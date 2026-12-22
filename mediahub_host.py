@@ -268,24 +268,106 @@ def _poster_name(vod: Dict[str, Any]) -> str:
     return s
 
 
-def _poster_url(vod: Dict[str, Any]) -> str:
+def _poster_url(vod: Dict[str, Any], base: str = "") -> str:
     title = _poster_name(vod)
     if not title:
         return ""
+    if base:
+        return base + "/cover.png?t=" + urllib.parse.quote(title, safe="")
     return "https://placehold.co/600x840/0b1120/6ea8fe/png?text=" + urllib.parse.quote(title, safe="")
 
 
-def _with_poster(items: List[Any]) -> List[Any]:
+def _with_poster(items: List[Any], base: str = "") -> List[Any]:
     """把站点的 favicon 占位图换成标题占位封面；已有的真实图片不动。"""
     for it in items:
         if not isinstance(it, dict):
             continue
         pic = str(it.get("vod_pic", "") or "")
         if pic.endswith("favicon.ico") or pic == "":
-            alt = _poster_url(it)
+            alt = _poster_url(it, base)
             if alt:
                 it["vod_pic"] = alt
     return items
+
+
+# ---- 服务器端生成封面（不依赖外网，手机能直接连到本接口源）----
+_COVER_CACHE: Dict[str, bytes] = {}
+_COVER_LOCK = threading.Lock()
+_COVER_FONTS = [
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def _pick_cover_font(size: int):
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return None
+    for path in _COVER_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
+
+
+def _wrap_cover_title(title: str, per_line: int = 8, max_lines: int = 4) -> List[str]:
+    t = str(title or "").strip() or "MediaHub"
+    return [t[i:i + per_line] for i in range(0, min(len(t), per_line * max_lines), per_line)] or ["MediaHub"]
+
+
+def _make_cover(title: str) -> bytes:
+    """用 PIL 画一张 600x840 的深色标题海报，返回 PNG 字节。失败返回 b''。"""
+    key = str(title or "")
+    with _COVER_LOCK:
+        if key in _COVER_CACHE:
+            return _COVER_CACHE[key]
+    data = b""
+    try:
+        from PIL import Image, ImageDraw
+        import io
+        W, H = 600, 840
+        img = Image.new("RGB", (W, H), (11, 17, 32))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, W, 14], fill=(76, 141, 255))
+        lines = _wrap_cover_title(key)
+        n = len(lines)
+        size = 104 if n == 1 else (88 if n == 2 else (72 if n == 3 else 58))
+        font = _pick_cover_font(size)
+        line_h = int(size * 1.28)
+        y = (H - line_h * n) // 2 - 24
+        for ln in lines:
+            try:
+                bbox = draw.textbbox((0, 0), ln, font=font)
+                w = bbox[2] - bbox[0]
+            except Exception:
+                w = size * len(ln)
+            draw.text(((W - w) // 2, y), ln, font=font, fill=(234, 241, 255))
+            y += line_h
+        try:
+            f2 = _pick_cover_font(26)
+            draw.text((40, H - 68), "MediaHub", font=f2, fill=(120, 150, 200))
+        except Exception:
+            pass
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        data = buf.getvalue()
+    except Exception as exc:
+        print("[host] 生成封面失败: %s" % exc)
+        data = b""
+    with _COVER_LOCK:
+        _COVER_CACHE[key] = data
+        if len(_COVER_CACHE) > 3000:
+            for k in list(_COVER_CACHE)[:1000]:
+                del _COVER_CACHE[k]
+    return data
 
 
 def resolve_play(play_id: str, flag: str = "") -> str:
@@ -309,7 +391,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
 
     # ---- 详情（必须带 ids）----
     if ids:
-        items = _with_poster(_rewrite_play_urls(_detail_items(ids), base_url))
+        items = _with_poster(_rewrite_play_urls(_detail_items(ids), base_url), base_url)
         return {
             "code": 1,
             "msg": "数据列表",
@@ -329,7 +411,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
         except Exception as exc:
             print("[host] 搜索失败: %s" % exc)
             result = {}
-        items = _with_poster(_as_list(result))
+        items = _with_poster(_as_list(result), base_url)
         pagecount, total, limit = _paging_from(result, page, len(items))
         return _wrap_list(items, page, pagecount, total, limit)
 
@@ -341,7 +423,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
         except Exception as exc:
             print("[host] 分类失败 %s: %s" % (tid, exc))
             result = {}
-        items = _with_poster(_as_list(result))
+        items = _with_poster(_as_list(result), base_url)
         pagecount, total, limit = _paging_from(result, page, len(items))
         response = _wrap_list(items, page, pagecount, total, limit)
         if ac in ("list", "class"):
@@ -359,7 +441,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
             result = SPIDER.homeContent(False)
         except Exception:
             result = {}
-    items = _with_poster(_as_list(result))
+    items = _with_poster(_as_list(result), base_url)
     pagecount, total, limit = _paging_from(result, 1, len(items))
     response = _wrap_list(items, 1, pagecount, total, limit)
     response["class"] = public_classes()
@@ -646,6 +728,14 @@ class Handler(BaseHTTPRequestHandler):
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
                 proto = self.headers.get("X-Forwarded-Proto") or "http"
                 self._send_json(build_ysc_config(host, proto))
+                return
+            if path in ("/cover.png", "/cover"):
+                title = _first(qs, "t", "text", "title", default="")
+                data = _make_cover(title[:40])
+                if data:
+                    self._send(data, "image/png")
+                else:
+                    self._send_json({"code": 0, "msg": "cover unavailable"}, 500)
                 return
             if path == "/spider.jar":
                 jar = get_spider_jar()
