@@ -342,6 +342,8 @@ def _make_cover(title: str) -> bytes:
         lines = _wrap_cover_title(key)
         n = len(lines)
         size = 104 if n == 1 else (88 if n == 2 else (72 if n == 3 else 58))
+        max_chars = max(len(x) for x in lines) or 1
+        size = min(size, max(40, int((W - 96) / max_chars)))   # 长标题自适应缩小，避免超出画布
         font = _pick_cover_font(size)
         line_h = int(size * 1.28)
         y = (H - line_h * n) // 2 - 24
