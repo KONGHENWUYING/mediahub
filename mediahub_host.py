@@ -1,0 +1,752 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+MediaHub 资源库 · 零服务器迷你宿主（TVBox CMS JSON 接口）
+
+把 mediahub_spider.py / mediahub_zhetian.py 的爬虫逻辑包成一个标准 MacCMS 风格的
+JSON 接口，任何 TVBox / 影视仓 / 猫影视 都能直接当「type=1（CMS）」源用——
+不需要 Java spider、不需要 drpy、不需要公网服务器，手机或电脑上跑这一条命令即可：
+
+    python3 mediahub_host.py                 # 0.0.0.0:8765
+    python3 mediahub_host.py --port 9000
+    python3 mediahub_host.py --spider mediahub_zhetian
+
+对外接口：
+    /api.php/provide/vod/?ac=list                 分类 + 第一页
+    /api.php/provide/vod/?ac=videolist&pg=1&t=1   分类翻页（t = 分类序号）
+    /api.php/provide/vod/?ac=videolist&wd=繁花&pg=1   搜索
+    /api.php/provide/vod/?ac=detail&ids=<vod_id>  详情
+    /tvbox.json                                   TVBox 配置（填到「配置地址」即可）
+    /                                            状态页 / 帮助
+
+只用 Python 标准库 + requests（爬虫本身用），Windows / macOS / Linux / Termux 通用。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# --------------------------------------------------------------------
+# 加载爬虫（同目录的 .py）
+# --------------------------------------------------------------------
+
+def _load_spider(module_name: str) -> Any:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    module_path = os.path.join(base_dir, module_name + ".py")
+    if os.path.exists(module_path):
+        spec = importlib.util.spec_from_file_location(module_name + "_hosted", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(module)
+    else:
+        module = importlib.import_module(module_name)
+
+    for class_name in ("MediaHubSpider", "SpiderCustom", "Spider"):
+        cls = getattr(module, class_name, None)
+        if cls is not None:
+            return cls()
+    raise SystemExit("找不到爬虫类（MediaHubSpider / SpiderCustom / Spider）: %s" % module_name)
+
+
+SPIDER: Any = None
+CLASSES: Optional[List[Dict[str, str]]] = None
+CLASS_LOCK = threading.Lock()
+
+
+def get_classes() -> List[Dict[str, str]]:
+    """分类表：优先用爬虫的 class_name/class_url，否则用 homeContent()['class']。
+    对外 type_id 用 "1","2",... 数字序号；_tid 保存爬虫内部 tid。
+    """
+    global CLASSES
+    if CLASSES is not None:
+        return CLASSES
+    with CLASS_LOCK:
+        if CLASSES is not None:
+            return CLASSES
+        result: List[Dict[str, str]] = []
+        names = list(getattr(SPIDER, "class_name", None) or [])
+        urls = list(getattr(SPIDER, "class_url", None) or [])
+        if names and urls and len(names) == len(urls):
+            for index, (name, url) in enumerate(zip(names, urls), 1):
+                result.append({"type_id": str(index), "type_name": str(name), "_tid": str(url)})
+        if not result:
+            try:
+                home = SPIDER.homeContent(False) or {}
+                for index, item in enumerate(home.get("class", []) or [], 1):
+                    if isinstance(item, dict):
+                        result.append({
+                            "type_id": str(index),
+                            "type_name": str(item.get("type_name", "")),
+                            "_tid": str(item.get("type_id", "")),
+                        })
+            except Exception as exc:
+                print("[host] 读取分类失败: %s" % exc)
+        CLASSES = result
+        return CLASSES
+
+
+def public_classes() -> List[Dict[str, str]]:
+    return [{"type_id": item["type_id"], "type_name": item["type_name"]} for item in get_classes()]
+
+
+def resolve_tid(type_id: Any) -> str:
+    text = str(type_id or "").strip()
+    for item in get_classes():
+        if item["type_id"] == text:
+            return item["_tid"]
+    return text or "latest"
+
+
+def _first(qs: Dict[str, List[str]], *keys: str, default: str = "") -> str:
+    for key in keys:
+        values = qs.get(key)
+        if values and values[0] != "":
+            return values[0]
+    return default
+
+
+def _to_int(value: Any, default: int = 1) -> int:
+    try:
+        return int(str(value).strip())
+    except Exception:
+        return default
+
+
+def _as_list(result: Any) -> List[Any]:
+    if isinstance(result, dict):
+        value = result.get("list", [])
+        return value if isinstance(value, list) else []
+    if isinstance(result, list):
+        return result
+    return []
+
+
+# --------------------------------------------------------------------
+# CMS JSON 结果组装
+# --------------------------------------------------------------------
+
+def _wrap_list(items: List[Any], page: int, pagecount: int, total: int, limit: int) -> Dict[str, Any]:
+    return {
+        "code": 1,
+        "msg": "数据列表",
+        "page": int(page),
+        "pagecount": int(max(pagecount, 1)) if total > 0 else 0,
+        "limit": str(int(limit or len(items) or 20)),
+        "total": int(total or 0),
+        "list": items,
+    }
+
+
+def _paging_from(result: Any, page: int, item_count: int) -> Tuple[int, int, int]:
+    """从爬虫返回的 dict 里取 (pagecount, total, limit)；拿不到就兜底。"""
+    pagecount, total, limit = 1, item_count, item_count or 24
+    if isinstance(result, dict):
+        try:
+            pagecount = int(result.get("pagecount", pagecount) or pagecount)
+        except Exception:
+            pass
+        try:
+            total = int(result.get("total", total) or total)
+        except Exception:
+            pass
+        try:
+            limit = int(result.get("limit", limit) or limit)
+        except Exception:
+            pass
+    if total <= 0 and item_count > 0:
+        total = item_count
+    if pagecount <= 0:
+        pagecount = 1
+    return pagecount, total, limit
+
+
+def _detail_one_safe(vod_id: str) -> List[Any]:
+    try:
+        return _as_list(SPIDER.detailContent([vod_id]))
+    except Exception as exc:
+        print("[host] 详情失败 %s: %s" % (vod_id[:16], exc))
+        return []
+
+
+def _detail_items(ids_string: str) -> List[Any]:
+    """ids 可能是 "a,b,c..." 一整串（影视仓会一次批量取多条详情）。
+    单条直接查；多条用线程池并发查，避免串行太慢被客户端超时断连。
+    """
+    id_list = [part.strip() for part in str(ids_string or "").split(",") if part.strip()]
+    if not id_list:
+        return []
+    if len(id_list) == 1:
+        return _detail_one_safe(id_list[0])
+    results: List[Any] = []
+    working = min(4, len(id_list))
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=working) as pool:
+            for chunk in pool.map(_detail_one_safe, id_list):
+                results.extend(chunk)
+    except Exception as exc:
+        print("[host] 批量详情并发失败（改串行）: %s" % exc)
+        results = []
+        for vod_id in id_list:
+            results.extend(_detail_one_safe(vod_id))
+    return results
+
+
+def _rewrite_play_urls(items: List[Any], base: str) -> List[Any]:
+    """CMS(type=1) 模式下 TVBox/影视仓 不会回调 spider 的 playerContent，必须给可直接播放的 URL。
+    spider 的剧集 id 是 "资源id|base64(文件名)"，这里改写成 http://<宿主>/play?e=<id>&f=<线路>，
+    由宿主的 /play 去调 /dav 拿直链并 302 跳转（播放器自动跟随）。"""
+    if not base:
+        return items
+    for vod in items:
+        if not isinstance(vod, dict):
+            continue
+        froms = str(vod.get("vod_play_from", "") or "").split("$$$")
+        groups = str(vod.get("vod_play_url", "") or "").split("$$$")
+        new_groups: List[str] = []
+        for index, group in enumerate(groups):
+            flag = froms[index] if index < len(froms) else ""
+            episodes: List[str] = []
+            for part in group.split("#"):
+                if not part:
+                    continue
+                if "$" in part:
+                    label, play_id = part.split("$", 1)
+                else:
+                    label, play_id = part, part
+                play_id = play_id.strip()
+                if play_id and not play_id.startswith("http"):
+                    play_id = "%s/play?e=%s&f=%s" % (
+                        base,
+                        urllib.parse.quote(play_id, safe=""),
+                        urllib.parse.quote(flag, safe=""),
+                    )
+                episodes.append("%s$%s" % (label, play_id))
+            new_groups.append("#".join(episodes))
+        vod["vod_play_url"] = "$$$".join(new_groups)
+    return items
+
+
+# --------------------------------------------------------------------
+# 封面（站点没有封面图，只有 SVG favicon，播放器渲染不出 → 用标题占位图兜底）
+# --------------------------------------------------------------------
+_MH_POSTER_TECH = re.compile(
+    r"[.\s_\[\]()（）-]*(?:2160p|1080p|720p|480p|4k|8k|web[-.]?dl|webrip|blu[-.]?ray|remux|"
+    r"hdr10\+?|hdr|dovi|dolby|hevc|h\.?26[45]|x26[45]|10bit|8bit|60fps|ddp\d?(?:\.\d)?|"
+    r"dts(?:-hd)?|atmos|aac|truehd|lpcm|s0\d+e\d+|第\s*\d+\s*[季集]|全\s*\d+\s*[集部])",
+    re.I,
+)
+
+
+def _poster_name(vod: Dict[str, Any]) -> str:
+    """从 vod_name 里抠出一个干净的短标题（去掉 hash / 年份 / 技术尾巴），用于占位封面。"""
+    s = str(vod.get("vod_name", "") or "").strip()
+    s = re.sub(r"^\s*\d+[\.、]\s*", "", s)                              # 去掉开头序号
+    s = re.sub(r"^[【\[][^】\]]*[】\]]+\s*", "", s)                       # 去掉开头装饰 【...】
+    s = re.sub(r"[【\[][^】\]]*[】\]]+\s*$", "", s).strip()              # 去掉结尾装饰 【...】
+    s = re.sub(r"[\[\{][\w\-.:/;()（）]+[\]\}]\s*$", "", s).strip()      # 去掉结尾 [hash] / {tmdb}
+    s = re.sub(r"[\(（]\d{4}[\)）]\s*$", "", s).strip()                  # 去掉结尾 (年份)
+    s = _MH_POSTER_TECH.sub("", s)                                        # 去掉技术尾巴
+    s = re.sub(r"\(.*\)|（.*）", "", s)                                   # 去掉残余括号
+    s = re.sub(r"[.\s_\-·]+", " ", s).strip(" .-_·")
+    if len(s) > 12:
+        s = s[:12] + "…"
+    return s
+
+
+def _poster_url(vod: Dict[str, Any]) -> str:
+    title = _poster_name(vod)
+    if not title:
+        return ""
+    return "https://placehold.co/600x840/0b1120/6ea8fe/png?text=" + urllib.parse.quote(title, safe="")
+
+
+def _with_poster(items: List[Any]) -> List[Any]:
+    """把站点的 favicon 占位图换成标题占位封面；已有的真实图片不动。"""
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        pic = str(it.get("vod_pic", "") or "")
+        if pic.endswith("favicon.ico") or pic == "":
+            alt = _poster_url(it)
+            if alt:
+                it["vod_pic"] = alt
+    return items
+
+
+def resolve_play(play_id: str, flag: str = "") -> str:
+    """把剧集 id 解析成最终播放直链（调 spider.playerContent → /dav URL）。"""
+    try:
+        result = SPIDER.playerContent(flag or "MediaHub", play_id)
+    except Exception as exc:
+        print("[host] playerContent 异常: %s" % exc)
+        return ""
+    if isinstance(result, dict):
+        return str(result.get("url", "") or "")
+    return ""
+
+
+def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
+    ac = _first(qs, "ac", default="list").lower()
+    page = max(1, _to_int(_first(qs, "pg", "page", default="1"), 1))
+    ids = _first(qs, "ids", "id")
+    keyword = _first(qs, "wd", "keyword", "k", "key")
+    type_id = _first(qs, "t", "tid", "type")
+
+    # ---- 详情（必须带 ids）----
+    if ids:
+        items = _with_poster(_rewrite_play_urls(_detail_items(ids), base_url))
+        return {
+            "code": 1,
+            "msg": "数据列表",
+            "page": 1,
+            "pagecount": 1,
+            "limit": str(len(items) or 1),
+            "total": len(items),
+            "list": items,
+        }
+
+    # ---- 搜索（注意：影视仓搜索会发 ac=detail&wd=xxx，不能当详情处理）----
+    if keyword:
+        try:
+            result = SPIDER.searchContent(key=keyword, pg=page)
+        except TypeError:
+            result = SPIDER.searchContent(keyword, str(page))
+        except Exception as exc:
+            print("[host] 搜索失败: %s" % exc)
+            result = {}
+        items = _with_poster(_as_list(result))
+        pagecount, total, limit = _paging_from(result, page, len(items))
+        return _wrap_list(items, page, pagecount, total, limit)
+
+    # ---- 分类 / 首页 ----
+    if type_id:
+        tid = resolve_tid(type_id)
+        try:
+            result = SPIDER.categoryContent(tid, str(page), False, {})
+        except Exception as exc:
+            print("[host] 分类失败 %s: %s" % (tid, exc))
+            result = {}
+        items = _with_poster(_as_list(result))
+        pagecount, total, limit = _paging_from(result, page, len(items))
+        response = _wrap_list(items, page, pagecount, total, limit)
+        if ac in ("list", "class"):
+            response["class"] = public_classes()
+        return response
+
+    # ---- 无 t 无 wd：首页第一页 + 分类 ----
+    tids = [item["_tid"] for item in get_classes()] or ["latest"]
+    result: Any = {}
+    try:
+        result = SPIDER.categoryContent(tids[0], "1", False, {})
+    except Exception as exc:
+        print("[host] 首页失败: %s" % exc)
+        try:
+            result = SPIDER.homeContent(False)
+        except Exception:
+            result = {}
+    items = _with_poster(_as_list(result))
+    pagecount, total, limit = _paging_from(result, 1, len(items))
+    response = _wrap_list(items, 1, pagecount, total, limit)
+    response["class"] = public_classes()
+    return response
+
+
+# --------------------------------------------------------------------
+# TVBox 配置
+# --------------------------------------------------------------------
+
+# 影视仓/ TVBox 的「配置地址」需要一个 spider jar 才会认为配置有效（纯 CMS 站用不到它，
+# 但配置里没有 spider 会被判「接口无效」，spider 为空串又会「jar加载失败」）。
+# 为了让手机端下载 jar 100% 稳定（不依赖外部域名），宿主自己在 /spider.jar 提供这份 jar：
+# 首次请求时从公开源下载并校验 md5 后缓存；配置里的 spider 写成 http://<本机>/spider.jar;md5;<md5>。
+# 注意：每个源有各自的 md5（不同 jar），所以按 (url, md5) 配对。
+SPIDER_JARS = [
+    ("https://raw.liucn.cc/box/fty.jar", "3d161697458ecbcd2651a749db761ba1"),
+    ("https://img2.gelonghui.com/library/e8e98-1943892b-5e65-47df-a8e0-5e11db6adde1.png", "e8e98bebfbddd850cf4e8cff101c3e58"),
+]
+
+_JAR_CACHE: Optional[bytes] = None
+_JAR_MD5: Optional[str] = None
+_JAR_LOCK = threading.Lock()
+
+
+def get_spider_jar() -> Optional[bytes]:
+    """按顺序尝试公开的 TVBox 标准 spider jar（dex jar），各自校验 md5 后缓存到内存。"""
+    global _JAR_CACHE, _JAR_MD5
+    if _JAR_CACHE is not None:
+        return _JAR_CACHE
+    with _JAR_LOCK:
+        if _JAR_CACHE is not None:
+            return _JAR_CACHE
+        for url, expected_md5 in SPIDER_JARS:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    chunk = resp.read()
+            except Exception as exc:
+                print("[host] 下载 spider jar 失败 %s: %s" % (url, exc))
+                continue
+            actual_md5 = hashlib.md5(chunk).hexdigest() if chunk else ""
+            if chunk and actual_md5 == expected_md5:
+                _JAR_CACHE = chunk
+                _JAR_MD5 = expected_md5
+                print("[host] spider jar 已就绪: %d 字节, md5=%s (来源 %s)" % (len(chunk), expected_md5, url))
+                return _JAR_CACHE
+            print("[host] spider jar md5 不匹配（期望 %s 实得 %s），换下一个源: %s" % (expected_md5, actual_md5, url))
+        print("[host] 所有 spider jar 源均不可用（网络连不上公开源）")
+        return None
+
+
+def build_tvbox_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
+    base = "%s://%s" % (proto, host_header)
+    api = base + "/api.php/provide/vod/"
+    spider = base + "/spider.jar"
+    if _JAR_MD5:
+        spider += ";md5;" + _JAR_MD5
+    return {
+        "spider": spider,
+        "sites": [
+            {
+                "key": "mediahub",
+                "name": "MediaHub资源库",
+                "type": 1,
+                "api": api,
+                "searchable": 1,
+                "quickSearch": 1,
+                "filterable": 0,
+            }
+        ],
+        "lives": [],
+        "parses": [],
+        "flags": [],
+        "wallpaper": "",
+        "warningText": "MediaHub 资源库（webdav.fucku.top）· 本配置由 mediahub_host.py 本地生成",
+    }
+
+
+def build_ysc_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
+    """影视仓 / TVBox「线路合集（多仓）」格式：urls 里每条指向一个单仓配置。"""
+    base = "%s://%s" % (proto, host_header)
+    return {
+        "urls": [
+            {"name": "MediaHub资源库", "url": base + "/tvbox.json"},
+        ],
+    }
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MediaHub 资源库 · 本地宿主</title>
+<style>body{font:15px/1.7 system-ui,"Microsoft YaHei",sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#20353b}
+code{background:#eef5f3;padding:2px 6px;border-radius:5px;word-break:break-all}
+h1{font-size:21px} li{margin:6px 0} .muted{color:#6b7e86}</style></head>
+<body>
+<h1>MediaHub 资源库 · 本地宿主</h1>
+<p class="muted">把 webdav.fucku.top 的爬虫包成了 TVBox 能直接用的 CMS JSON 接口，无需公网服务器。</p>
+<ul>
+  <li>TVBox 配置地址：<code>__BASE__/tvbox.json</code></li>
+  <li>影视仓「线路合集」地址：<code>__BASE__/ysc.json</code></li>
+  <li>或直接把 CMS 接口当源：<code>__BASE__/api.php/provide/vod/</code>（type=1）</li>
+  <li>试一下列表：<a href="/api.php/provide/vod/?ac=list">/api.php/provide/vod/?ac=list</a></li>
+  <li>搜索：<code>/api.php/provide/vod/?ac=videolist&amp;wd=繁花&amp;pg=1</code></li>
+</ul>
+<p class="muted">同一台手机上的 TVBox 用 127.0.0.1；电视盒子用上面显示的局域网 IP（同一 Wi-Fi）。</p>
+</body></html>
+"""
+
+
+# --------------------------------------------------------------------
+# HTTP 服务
+# --------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MediaHubHost/1.0"
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def handle(self) -> None:
+        # 客户端（影视仓）超时自己断开后会抛 ConnectionResetError，静默处理不打印堆栈
+        try:
+            super(Handler, self).handle()
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
+            pass
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        try:
+            print("[host] %s - %s" % (self.address_string(), fmt % args))
+        except Exception:
+            pass
+
+    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send(body, "application/json; charset=utf-8", status)
+
+    def _send_html(self, text: str, status: int = 200) -> None:
+        self._send(text.encode("utf-8"), "text/html; charset=utf-8", status)
+
+    _MIME_BY_EXT = {
+        ".mkv": "video/x-matroska", ".mkv": "video/x-matroska",
+        ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+        ".ts": "video/mp2t", ".m2ts": "video/mp2t", ".mpg": "video/mpeg", ".mpeg": "video/mpeg",
+        ".iso": "video/mp4", ".wmv": "video/x-ms-wmv", ".avi": "video/x-msvideo",
+        ".flv": "video/x-flv", ".webm": "video/webm", ".3gp": "video/3gpp", ".mpg4": "video/mp4",
+    }
+
+    def _mime_for(self, url: str, fallback: str = "video/mp4") -> str:
+        path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+        ext = os.path.splitext(path.lower())[1]
+        return self._MIME_BY_EXT.get(ext, fallback)
+
+    def _stream_proxy(self, upstream_url: str, play_id: str) -> None:
+        """把上游（webdav → 123 CDN）的视频按 Range 流式转发给播放器。
+        播放器只跟 127.0.0.1 打交道；重定向 / CDN 鉴权 / MIME 都由宿主代劳。"""
+        rng = (self.headers.get("Range") or "").strip()
+        # 流式阶段禁用 socket 超时：CDN 首包可能 ~15s，不能让 60s 处理器超时把慢流杀掉
+        try:
+            self.connection.settimeout(None)
+        except Exception:
+            pass
+        # 播放器没带 Range 时强制从 0 取，保证拿到 206 + Content-Range（总长），让播放器可 seek
+        upstream_range = rng if rng else "bytes=0-"
+        base_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://webdav.fucku.top/",
+        }
+        resp = None
+        last_exc = None
+        for attempt in (1, 2):
+            req = urllib.request.Request(upstream_url, headers=dict(base_headers))
+            req.add_header("Range", upstream_range)
+            try:
+                resp = urllib.request.urlopen(req, timeout=90)
+                break
+            except urllib.error.HTTPError as ex:
+                if ex.code == 416:  # Range 越界（seek 到文件尾）
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Content-Range", "bytes */0")
+                    self.end_headers()
+                    return
+                if ex.code in (500, 502, 503, 504) and attempt == 1:
+                    last_exc = ex
+                    continue
+                print("[host] /play 上游 %s: %s" % (ex.code, play_id[:16]))
+                self._send_json({"code": 0, "msg": "upstream %s" % ex.code}, 502)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 1:
+                    import time
+                    time.sleep(0.4)
+                    continue
+                break
+        if resp is None:
+            print("[host] /play 上游不可用: %s %s" % (last_exc, play_id[:16]))
+            self._send_json({"code": 0, "msg": "upstream unavailable"}, 502)
+            return
+        sent = 0
+        try:
+            crange = resp.headers.get("Content-Range")
+            clen = resp.headers.get("Content-Length")
+            ctype = self._mime_for(upstream_url)
+            status = 206 if crange else 200
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            if crange:
+                self.send_header("Content-Range", crange)
+            if clen:
+                self.send_header("Content-Length", clen)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.close_connection = True  # 大流传完即断开，避免 keep-alive 挂住
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                sent += len(chunk)
+            self.wfile.flush()
+            print("[host] /play 已输出 %.2f MB [%s] %s" % (sent / 1048576, status, play_id[:16]))
+        except (BrokenPipeError, ConnectionResetError):
+            print("[host] /play 客户端断开（已传 %.2f MB）%s" % (sent / 1048576, play_id[:16]))
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._send(b"", "text/plain", 204)
+
+    def _handle(self) -> None:
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            if path == "/api.php/provide/vod":
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                proto = self.headers.get("X-Forwarded-Proto") or "http"
+                data = handle_vod(qs, "%s://%s" % (proto, host))
+                data.pop("_search", None)
+                self._send_json(data)
+                return
+            if path == "/play":
+                play_id = _first(qs, "e", "id", default="")
+                flag = _first(qs, "f", "flag", default="")
+                if not play_id:
+                    self._send_json({"code": 0, "msg": "missing e"}, 400)
+                    return
+                upstream = resolve_play(play_id, flag)
+                if not upstream:
+                    self._send_json({"code": 0, "msg": "no play url"}, 502)
+                    return
+                self._stream_proxy(upstream, play_id)
+                return
+            if path == "/tvbox.json":
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                proto = self.headers.get("X-Forwarded-Proto") or "http"
+                self._send_json(build_tvbox_config(host, proto))
+                return
+            if path in ("/ysc.json", "/duocang.json", "/lines.json"):
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                proto = self.headers.get("X-Forwarded-Proto") or "http"
+                self._send_json(build_ysc_config(host, proto))
+                return
+            if path == "/spider.jar":
+                jar = get_spider_jar()
+                if jar:
+                    self._send(jar, "application/java-archive")
+                else:
+                    self._send_json({"code": 0, "msg": "spider jar unavailable"}, 502)
+                return
+            if path == "/health":
+                self._send_json({"ok": True, "spider": type(SPIDER).__name__, "jar_ready": _JAR_CACHE is not None, "jar_md5": _JAR_MD5})
+                return
+            if path == "/":
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                self._send_html(INDEX_HTML.replace("__BASE__", "http://" + host))
+                return
+            self._send_json({"code": 0, "msg": "not found: %s" % path}, 404)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            print("[host] 处理异常: %s" % exc)
+            try:
+                self._send_json({"code": 0, "msg": str(exc)}, 500)
+            except Exception:
+                pass
+
+
+PORT = 8765
+HOST = "0.0.0.0"
+
+
+def _lan_ips() -> List[str]:
+    ips: List[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("223.5.5.5", 80))
+            ips.append(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except Exception:
+        pass
+    return [ip for ip in ips if ip and not ip.startswith("127.")]
+
+
+def _pick_default_spider() -> str:
+    """有 requests 用 dr_py 版；没有就用自带 urllib 兜底的遮天法版（无需 pip 装依赖）。"""
+    try:
+        import requests  # noqa: F401
+        return "mediahub_spider"
+    except Exception:
+        return "mediahub_zhetian"
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    global PORT, HOST, SPIDER
+    parser = argparse.ArgumentParser(description="MediaHub 资源库 · TVBox CMS JSON 本地宿主")
+    parser.add_argument("--port", "-p", type=int, default=8765, help="监听端口（默认 8765）")
+    parser.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0，局域网可访问）")
+    parser.add_argument("--spider", default="", help="爬虫模块名（同目录 .py；默认自动选 mediahub_spider / mediahub_zhetian）")
+    args = parser.parse_args(argv)
+
+    PORT = int(args.port)
+    HOST = str(args.host)
+    spider_name = str(args.spider or "") or _pick_default_spider()
+    try:
+        SPIDER = _load_spider(spider_name)
+    except Exception as exc:
+        if spider_name != "mediahub_zhetian":
+            print("[host] 加载 %s 失败（%s），改用 mediahub_zhetian" % (spider_name, exc))
+            SPIDER = _load_spider("mediahub_zhetian")
+        else:
+            raise
+
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+
+    # 后台预热 spider jar（第一次请求 /spider.jar 时就不用等下载）
+    threading.Thread(target=get_spider_jar, daemon=True).start()
+
+    print("=" * 62)
+    print("MediaHub 资源库 · 本地宿主已启动（爬虫: %s）" % type(SPIDER).__name__)
+    print("  TVBox 配置地址 : http://127.0.0.1:%d/tvbox.json" % PORT)
+    print("  CMS 接口      : http://127.0.0.1:%d/api.php/provide/vod/" % PORT)
+    for ip in _lan_ips():
+        print("  局域网(电视用): http://%s:%d/tvbox.json" % (ip, PORT))
+    print("  Ctrl+C 退出")
+    print("=" * 62)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[host] 已停止")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
