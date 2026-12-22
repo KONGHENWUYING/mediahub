@@ -292,6 +292,7 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
 
 # ---- 服务器端生成封面（不依赖外网，手机能直接连到本接口源）----
 _COVER_CACHE: Dict[str, bytes] = {}
+_COVER_ERR = ""
 _COVER_LOCK = threading.Lock()
 _COVER_FONTS = [
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -325,6 +326,7 @@ def _wrap_cover_title(title: str, per_line: int = 8, max_lines: int = 4) -> List
 
 def _make_cover(title: str) -> bytes:
     """用 PIL 画一张 600x840 的深色标题海报，返回 PNG 字节。失败返回 b''。"""
+    global _COVER_ERR
     key = str(title or "")
     with _COVER_LOCK:
         if key in _COVER_CACHE:
@@ -361,6 +363,7 @@ def _make_cover(title: str) -> bytes:
         data = buf.getvalue()
     except Exception as exc:
         print("[host] 生成封面失败: %s" % exc)
+        _COVER_ERR = "%s: %s" % (type(exc).__name__, exc)
         data = b""
     with _COVER_LOCK:
         _COVER_CACHE[key] = data
@@ -735,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                 if data:
                     self._send(data, "image/png")
                 else:
-                    self._send_json({"code": 0, "msg": "cover unavailable"}, 500)
+                    self._send_json({"code": 0, "msg": "cover unavailable", "err": _COVER_ERR}, 500)
                 return
             if path == "/spider.jar":
                 jar = get_spider_jar()
