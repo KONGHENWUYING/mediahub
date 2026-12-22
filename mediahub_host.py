@@ -30,10 +30,12 @@ import importlib
 import importlib.util
 import json
 import os
+import queue
 import re
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -252,8 +254,8 @@ _MH_POSTER_TECH = re.compile(
 )
 
 
-def _poster_name(vod: Dict[str, Any]) -> str:
-    """从 vod_name 里抠出一个干净的短标题（去掉 hash / 年份 / 技术尾巴），用于占位封面。"""
+def _poster_name(vod: Dict[str, Any], limit: int = 12) -> str:
+    """从 vod_name 里抠出一个干净的短标题（去掉 hash / 年份 / 技术尾巴），用于封面。"""
     s = str(vod.get("vod_name", "") or "").strip()
     s = re.sub(r"^\s*\d+[\.、]\s*", "", s)                              # 去掉开头序号
     s = re.sub(r"^[【\[][^】\]]*[】\]]+\s*", "", s)                       # 去掉开头装饰 【...】
@@ -263,9 +265,293 @@ def _poster_name(vod: Dict[str, Any]) -> str:
     s = _MH_POSTER_TECH.sub("", s)                                        # 去掉技术尾巴
     s = re.sub(r"\(.*\)|（.*）", "", s)                                   # 去掉残余括号
     s = re.sub(r"[.\s_\-·]+", " ", s).strip(" .-_·")
-    if len(s) > 12:
-        s = s[:12] + "…"
+    if limit and len(s) > limit:
+        s = s[:limit - 1] + "…"
     return s
+
+
+# ---- 豆瓣海报（subject_suggest 查封面；图片走同源 /img 代理，避免防盗链）----
+_DOUBAN_CACHE: Dict[str, Tuple[float, str]] = {}
+_DOUBAN_LOCK = threading.Lock()
+_DOUBAN_TTL = 6 * 3600
+_DOUBAN_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+_DOUBAN_UA_MOBILE = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+
+
+def _douban_candidates(title: str) -> List[str]:
+    """给一个标题生成几个候选查询词（应对 中英混排 / 括号 / 年份 / 后缀）。"""
+    s = str(title or "").strip()
+    out: List[str] = []
+
+    def add(x: Any) -> None:
+        t = re.sub(r"\s+", " ", str(x or "")).strip(" .-_·")
+        if t and t not in out:
+            out.append(t)
+
+    add(s)
+    add(re.split(r"[【\[(（]", s)[0])                      # 括号前
+    add(re.split(r"(?:19|20)\d{2}", s)[0])                 # 年份前
+    add(re.split(r"\s+", s)[0])                             # 第一个词
+    m = re.search(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9A-Za-z ]{0,24}", s)
+    if m:
+        add(m.group(0))                                     # 第一段中文
+    add(re.sub(r"(中文|国语|粤语|双语|中字|高清|未删减|无删减|完整版|全集|完结)$", "", s))
+    return [c for c in out if c][:6]
+
+
+def _douban_suggest(query: str, year: str = "", attempts: int = 2) -> str:
+    """豆瓣 subject_suggest：返回海报 img URL（可指定尝试次数）。"""
+    tries = max(1, int(attempts or 1))
+    for attempt in range(tries):
+        try:
+            api_url = "https://movie.douban.com/j/subject_suggest?q=" + urllib.parse.quote(query)
+            req = urllib.request.Request(api_url, headers={
+                "User-Agent": _DOUBAN_UA, "Referer": "https://movie.douban.com/"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                payload = json.loads(r.read().decode("utf-8", "ignore") or "[]")
+            if isinstance(payload, list) and payload:
+                picked = ""
+                for item in payload:
+                    if not isinstance(item, dict):
+                        continue
+                    img = str(item.get("img", "") or "").replace("\\/", "/")
+                    if img.startswith("//"):
+                        img = "https:" + img
+                    if not img.startswith("http"):
+                        continue
+                    if not picked:
+                        picked = img
+                    if year and str(item.get("year", "")) == str(year):
+                        return img
+                if picked:
+                    return picked
+        except Exception:
+            pass
+        if attempt < tries - 1:
+            time.sleep(0.6)
+    return ""
+
+
+def _douban_rexxar(query: str, year: str = "") -> str:
+    """豆瓣 rexxar 搜索兜底：取 subjects[].target.cover_url。"""
+    try:
+        api_url = ("https://m.douban.com/rexxar/api/v2/search?q=%s&type=movie&count=5"
+                   % urllib.parse.quote(query))
+        req = urllib.request.Request(api_url, headers={
+            "User-Agent": _DOUBAN_UA_MOBILE, "Referer": "https://m.douban.com/"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        items = ((data.get("subjects") or {}).get("items") or []) if isinstance(data, dict) else []
+        picked = ""
+        for it in items:
+            t = it.get("target") or {}
+            cover = str(t.get("cover_url") or "")
+            if not cover:
+                continue
+            if not picked:
+                picked = cover
+            if year and str(t.get("year") or "") == str(year):
+                return cover
+        return picked
+    except Exception:
+        return ""
+
+
+_TMDB_TOKEN = (os.environ.get("TMDB_TOKEN", "") or "").strip()
+_TMDB_BASES = ["https://api.tmdb.org/3", "https://api.themoviedb.org/3"]
+
+
+def _tmdb_lookup(title: str, year: str = "") -> str:
+    """用 TMDB 搜海报（中文片名走 language=zh-CN）；未配置 TMDB_TOKEN 时返回 ''。"""
+    if not _TMDB_TOKEN:
+        return ""
+    q = str(title or "").strip()
+    if not q:
+        return ""
+    for base in _TMDB_BASES:
+        try:
+            url = ("%s/search/multi?api_key=%s&query=%s&language=zh-CN"
+                   % (base, _TMDB_TOKEN, urllib.parse.quote(q)))
+            req = urllib.request.Request(url, headers={"User-Agent": _DOUBAN_UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            results = data.get("results") or [] if isinstance(data, dict) else []
+            picked = ""
+            for it in results:
+                if not isinstance(it, dict):
+                    continue
+                path = str(it.get("poster_path") or "")
+                if not path.startswith("/"):
+                    continue
+                date = str(it.get("release_date") or it.get("first_air_date") or "")
+                if not picked:
+                    picked = path
+                if year and date[:4] == str(year):
+                    return "https://image.tmdb.org/t/p/w500" + path
+                name = str(it.get("title") or it.get("name") or "")
+                if name and name == q and not picked:
+                    picked = path
+            if picked:
+                return "https://image.tmdb.org/t/p/w500" + picked
+        except Exception:
+            continue
+    return ""
+
+
+def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
+    """查海报：TMDB(有 token) → 豆瓣(多候选 suggest → rexxar) → 空。整条限时 budget 秒。"""
+    key = str(title or "").strip()
+    if not key:
+        return ""
+    cache_key = key + "|" + str(year or "")
+    now = time.time()
+    with _DOUBAN_LOCK:
+        hit = _DOUBAN_CACHE.get(cache_key)
+        if hit:
+            if hit[1]:
+                if (now - hit[0]) < _DOUBAN_TTL:
+                    return hit[1]
+            elif (now - hit[0]) < 300:
+                return ""
+
+    img_url = ""
+    candidates = _douban_candidates(key)
+    if _TMDB_TOKEN:
+        for cand in candidates[:4]:
+            img_url = _tmdb_lookup(cand, year)
+            if img_url:
+                break
+    if img_url:
+        with _DOUBAN_LOCK:
+            _DOUBAN_CACHE[cache_key] = (now, img_url)
+        return img_url
+
+    deadline = time.monotonic() + max(1.0, float(budget or 4.0))
+    for cand in candidates:
+        if time.monotonic() > deadline:
+            break
+        img_url = _douban_suggest(cand, year, attempts=1)
+        if img_url:
+            break
+    if not img_url and time.monotonic() < deadline:
+        for cand in candidates[:2]:
+            if time.monotonic() > deadline:
+                break
+            img_url = _douban_rexxar(cand, year)
+            if img_url:
+                break
+    with _DOUBAN_LOCK:
+        _DOUBAN_CACHE[cache_key] = (now, img_url)
+    return img_url
+
+
+def _douban_cached(title: str, year: str = "") -> str:
+    """只读缓存，绝不等网络：去重后丢进后台队列，由单 worker 慢慢查（避免豆瓣限流）。"""
+    key = str(title or "").strip()
+    if not key:
+        return ""
+    cache_key = key + "|" + str(year or "")
+    now = time.time()
+    with _DOUBAN_LOCK:
+        hit = _DOUBAN_CACHE.get(cache_key)
+        if hit:
+            if hit[1]:
+                return hit[1] if (now - hit[0]) < _DOUBAN_TTL else ""
+            if (now - hit[0]) < 300:
+                return ""
+    _douban_warm([(key, year)])
+    return ""
+
+
+_DOUBAN_Q: "queue.Queue" = queue.Queue(maxsize=4000)
+_DOUBAN_SEEN: Dict[str, float] = {}
+_DOUBAN_WORKER_STARTED = False
+
+
+def _douban_worker() -> None:
+    while True:
+        item = _DOUBAN_Q.get()
+        try:
+            t, y = item
+            _douban_lookup(t, y, budget=4.0)
+        except Exception:
+            pass
+        finally:
+            try:
+                _DOUBAN_Q.task_done()
+            except Exception:
+                pass
+        time.sleep(0.2)   # 给豆瓣留点喘息，避免被限流
+
+
+def _douban_warm(pairs: List[Tuple[str, str]]) -> None:
+    """把 (标题, 年份) 加入后台查询队列（去重、丢弃太久以前的重复）。"""
+    global _DOUBAN_WORKER_STARTED
+    if not _DOUBAN_WORKER_STARTED:
+        with _DOUBAN_LOCK:
+            if not _DOUBAN_WORKER_STARTED:
+                for _i in range(2):
+                    th = threading.Thread(target=_douban_worker, daemon=True)
+                    th.start()
+                _DOUBAN_WORKER_STARTED = True
+    now = time.time()
+    for t, y in pairs:
+        key = str(t or "").strip()
+        if not key:
+            continue
+        cache_key = key + "|" + str(y or "")
+        with _DOUBAN_LOCK:
+            seen = _DOUBAN_SEEN.get(cache_key)
+            if seen and (now - seen) < 1800:
+                continue
+            _DOUBAN_SEEN[cache_key] = now
+            if len(_DOUBAN_SEEN) > 5000:
+                for k in list(_DOUBAN_SEEN)[:2000]:
+                    del _DOUBAN_SEEN[k]
+        try:
+            _DOUBAN_Q.put_nowait((key, y))
+        except Exception:
+            break
+
+
+_IMG_CACHE: Dict[str, Tuple[float, bytes, str]] = {}
+_IMG_LOCK = threading.Lock()
+_IMG_TTL = 6 * 3600
+
+
+def _fetch_image(url: str) -> Tuple[bytes, str]:
+    """带 Referer 拉豆瓣图片（防 418 防盗链），带 6 小时内存缓存。"""
+    u = str(url or "").strip()
+    if not u:
+        return b"", "image/jpeg"
+    host = (urllib.parse.urlparse(u).hostname or "").lower()
+    if not (host.endswith("doubanio.com") or host.endswith("douban.com") or host.endswith("tmdb.org")):
+        return b"", "image/jpeg"
+    now = time.time()
+    with _IMG_LOCK:
+        hit = _IMG_CACHE.get(u)
+        if hit and (now - hit[0]) < _IMG_TTL:
+            return hit[1], hit[2]
+    data, ctype = b"", "image/jpeg"
+    try:
+        req = urllib.request.Request(u, headers={
+            "User-Agent": _DOUBAN_UA, "Referer": "https://movie.douban.com/"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            ctype = r.headers.get("Content-Type") or "image/jpeg"
+            data = r.read()
+    except Exception as exc:
+        print("[host] 拉豆瓣图片失败 %s: %s" % (u, exc))
+    if data:
+        with _IMG_LOCK:
+            _IMG_CACHE[u] = (now, data, ctype)
+            if len(_IMG_CACHE) > 2000:
+                for k in list(_IMG_CACHE)[:800]:
+                    del _IMG_CACHE[k]
+    return data, ctype
 
 
 def _poster_url(vod: Dict[str, Any], base: str = "") -> str:
@@ -278,15 +564,32 @@ def _poster_url(vod: Dict[str, Any], base: str = "") -> str:
 
 
 def _with_poster(items: List[Any], base: str = "") -> List[Any]:
-    """把站点的 favicon 占位图换成标题占位封面；已有的真实图片不动。"""
+    """给缺封面的条目补海报（非阻塞）：
+    命中豆瓣缓存 → 用同源 /img 代理；没命中 → 先给文字封面并把标题丢进后台队列，
+    后台查完写进缓存，下次列表请求就是豆瓣海报。"""
+    misses: List[Tuple[str, str]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
         pic = str(it.get("vod_pic", "") or "")
-        if pic.endswith("favicon.ico") or pic == "":
+        if not (pic.endswith("favicon.ico") or pic == "" or "/cover.png" in pic):
+            continue
+        title = _poster_name(it, limit=0)
+        year = str(it.get("vod_year", "") or "")
+        if not year:
+            matched = re.search(r"(?:19|20)\d{2}", str(it.get("vod_name", "")))
+            year = matched.group(0) if matched else ""
+        durl = _douban_cached(title, year) if title else ""
+        if durl and base:
+            it["vod_pic"] = base + "/img?u=" + urllib.parse.quote(durl, safe="")
+        else:
             alt = _poster_url(it, base)
             if alt:
                 it["vod_pic"] = alt
+            if title and base:
+                misses.append((title, year))
+    if misses:
+        _douban_warm(misses)
     return items
 
 
@@ -741,6 +1044,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(data, "image/png")
                 else:
                     self._send_json({"code": 0, "msg": "cover unavailable", "err": _COVER_ERR}, 500)
+                return
+            if path in ("/img", "/image"):
+                img_url = _first(qs, "u", "url", default="")
+                data, ctype = _fetch_image(img_url)
+                if data:
+                    self._send(data, ctype)
+                else:
+                    self._send_json({"code": 0, "msg": "image unavailable"}, 502)
                 return
             if path == "/spider.jar":
                 jar = get_spider_jar()
