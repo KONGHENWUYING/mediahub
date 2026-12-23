@@ -305,7 +305,8 @@ def _douban_candidates(title: str) -> List[str]:
             return
         out.append(t)
 
-    step1 = re.sub(r"^(?:[A-Za-z]{1,5})?\s*\d{1,4}\s*[.、\-_)]\s*", "", raw)   # 去掉开头 110. / Top084 / 5-
+    step0 = re.sub(r"^(?:[\[【][^\]】]*[\]】]\s*)+", "", raw)                 # 去掉开头 [LoliHouse] 这类字幕组标签
+    step1 = re.sub(r"^(?:[A-Za-z]{1,5})?\s*\d{1,4}\s*[.、\-_)]\s*", "", step0)   # 去掉开头 110. / Top084 / 5-
     step1 = re.sub(r"^[\[【(（\s]+", "", step1)                                  # 去掉开头残留的括号
     add(step1)
     step2 = clean(step1)
@@ -418,12 +419,15 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
             results = data.get("results") or [] if isinstance(data, dict) else []
             best_score = 0
             best_path = ""
+            first_path = ""
             for it in results:
                 if not isinstance(it, dict):
                     continue
                 path = str(it.get("poster_path") or "")
                 if not path.startswith("/"):
                     continue
+                if not first_path:
+                    first_path = path
                 name = str(it.get("title") or it.get("name") or "").strip()
                 nl = name.lower()
                 date = str(it.get("release_date") or it.get("first_air_date") or "")
@@ -440,6 +444,9 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
                     best_score, best_path = score, path
             if best_path and best_score >= 1:
                 return "https://image.tmdb.org/t/p/w500" + best_path
+            if first_path:
+                # 打分全 0（如罗马字 ↔ 中文译名）时，接受 TMDB 的相关度首条
+                return "https://image.tmdb.org/t/p/w500" + first_path
         except Exception as exc:
             _TMDB_ERR = "%s: %s" % (type(exc).__name__, str(exc)[:120])
             continue
@@ -683,6 +690,15 @@ def _poster_url(vod: Dict[str, Any], base: str = "") -> str:
     return "https://placehold.co/600x840/0b1120/6ea8fe/png?text=" + urllib.parse.quote(title, safe="")
 
 
+_COLLECTION_HINTS = ("合集", "系列", "全集", "合辑", "套装", "top250", "全6部", "全 6 部", "多部")
+
+
+def _is_collection_name(name: str) -> bool:
+    """合集/系列 类资源没有单一海报（别拿其中一部顶上去），保留文字封面。"""
+    low = str(name or "").lower()
+    return any(h in low for h in _COLLECTION_HINTS)
+
+
 def _with_poster(items: List[Any], base: str = "") -> List[Any]:
     """给缺封面的条目补海报：
     1) 查内存缓存（有就用 /img 代理海报）；
@@ -696,19 +712,27 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
         if not (pic.endswith("favicon.ico") or pic == "" or "/cover.png" in pic):
             continue
         title = _poster_name(it, limit=0)
+        # 查海报用「原始片名」生成候选词（_poster_name 会把 “[4K]…” 类杂项清坏）
+        raw_name = str(it.get("vod_name", "") or "").strip()
+        lookup_title = raw_name or title
+        if _is_collection_name(raw_name):
+            alt = _poster_url(it, base)
+            if alt:
+                it["vod_pic"] = alt
+            continue
         year = str(it.get("vod_year", "") or "")
         if not year:
-            matched = re.search(r"(?:19|20)\d{2}", str(it.get("vod_name", "")))
+            matched = re.search(r"(?:19|20)\d{2}", raw_name)
             year = matched.group(0) if matched else ""
-        durl = _douban_peek(title, year) if title else ""
+        durl = _douban_peek(lookup_title, year) if lookup_title else ""
         if durl and base:
             it["vod_pic"] = base + "/img?u=" + urllib.parse.quote(durl, safe="")
         else:
             alt = _poster_url(it, base)
             if alt:
                 it["vod_pic"] = alt
-            if title and base:
-                pending.append((it, title, year))
+            if lookup_title and base:
+                pending.append((it, lookup_title, year))
     if pending:
         _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=3.0, workers=8)
         for it, title, year in pending:
