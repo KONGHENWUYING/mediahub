@@ -274,6 +274,7 @@ def _poster_name(vod: Dict[str, Any], limit: int = 12) -> str:
 _DOUBAN_CACHE: Dict[str, Tuple[float, str]] = {}
 _DOUBAN_LOCK = threading.Lock()
 _DOUBAN_TTL = 6 * 3600
+_DOUBAN_THROTTLED = 0.0
 _DOUBAN_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -305,6 +306,7 @@ def _douban_candidates(title: str) -> List[str]:
 
 def _douban_suggest(query: str, year: str = "", attempts: int = 2) -> str:
     """豆瓣 subject_suggest：返回海报 img URL（可指定尝试次数）。"""
+    global _DOUBAN_THROTTLED
     tries = max(1, int(attempts or 1))
     for attempt in range(tries):
         try:
@@ -313,6 +315,10 @@ def _douban_suggest(query: str, year: str = "", attempts: int = 2) -> str:
                 "User-Agent": _DOUBAN_UA, "Referer": "https://movie.douban.com/"})
             with urllib.request.urlopen(req, timeout=8) as r:
                 payload = json.loads(r.read().decode("utf-8", "ignore") or "[]")
+            if not payload:
+                _DOUBAN_THROTTLED = time.time()   # 空数组 = 被限流/无结果
+            else:
+                _DOUBAN_THROTTLED = 0.0
             if isinstance(payload, list) and payload:
                 picked = ""
                 for item in payload:
@@ -365,9 +371,14 @@ _TMDB_TOKEN = (os.environ.get("TMDB_TOKEN", "") or "").strip()
 _TMDB_BASES = ["https://api.tmdb.org/3", "https://api.themoviedb.org/3"]
 
 
+_TMDB_ERR = ""
+
+
 def _tmdb_lookup(title: str, year: str = "") -> str:
     """用 TMDB 搜海报（中文片名走 language=zh-CN）；未配置 TMDB_TOKEN 时返回 ''。"""
+    global _TMDB_ERR
     if not _TMDB_TOKEN:
+        _TMDB_ERR = "no token"
         return ""
     q = str(title or "").strip()
     if not q:
@@ -397,7 +408,8 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
                     picked = path
             if picked:
                 return "https://image.tmdb.org/t/p/w500" + picked
-        except Exception:
+        except Exception as exc:
+            _TMDB_ERR = "%s: %s" % (type(exc).__name__, str(exc)[:120])
             continue
     return ""
 
@@ -449,6 +461,30 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
     with _DOUBAN_LOCK:
         _DOUBAN_CACHE[cache_key] = (now, img_url)
     return img_url
+
+
+def _poster_debug(title: str) -> Dict[str, Any]:
+    """诊断：分别试 TMDB / 豆瓣 suggest / rexxar，返回各自结果或错误。"""
+    out: Dict[str, Any] = {"title": title, "tmdb_token": bool(_TMDB_TOKEN),
+                           "douban_throttled_ago": (round(time.time() - _DOUBAN_THROTTLED, 1) if _DOUBAN_THROTTLED else None)}
+    try:
+        out["candidates"] = _douban_candidates(title)
+    except Exception as exc:
+        out["candidates_err"] = str(exc)[:100]
+    try:
+        out["tmdb"] = _tmdb_lookup(title, "")[:140]
+        out["tmdb_err"] = _TMDB_ERR
+    except Exception as exc:
+        out["tmdb_exc"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    try:
+        out["douban_suggest"] = _douban_suggest(title, "", attempts=1)[:140]
+    except Exception as exc:
+        out["suggest_exc"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    try:
+        out["douban_rexxar"] = _douban_rexxar(title, "")[:140]
+    except Exception as exc:
+        out["rexxar_exc"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    return out
 
 
 def _douban_peek(title: str, year: str = "") -> str:
@@ -1118,7 +1154,18 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"code": 0, "msg": "spider jar unavailable"}, 502)
                 return
             if path == "/health":
-                self._send_json({"ok": True, "spider": type(SPIDER).__name__, "jar_ready": _JAR_CACHE is not None, "jar_md5": _JAR_MD5})
+                hits = sum(1 for v in list(_DOUBAN_CACHE.values()) if v[1])
+                self._send_json({
+                    "ok": True, "spider": type(SPIDER).__name__,
+                    "jar_ready": _JAR_CACHE is not None, "jar_md5": _JAR_MD5,
+                    "tmdb_token": bool(_TMDB_TOKEN), "tmdb_err": _TMDB_ERR,
+                    "poster_cache": len(_DOUBAN_CACHE), "poster_hits": hits,
+                    "douban_throttled": _DOUBAN_THROTTLED,
+                })
+                return
+            if path == "/poster_debug":
+                title = _first(qs, "t", "title", default="繁花")
+                self._send_json(_poster_debug(title))
                 return
             if path == "/":
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
