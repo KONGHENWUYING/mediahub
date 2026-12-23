@@ -804,7 +804,7 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
             if lookup_title and base:
                 pending.append((it, lookup_title, year))
     if pending:
-        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=3.0, workers=8)
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.0, workers=10)
         for it, title, year in pending:
             durl = _douban_peek(title, year)
             if durl:
@@ -1345,6 +1345,36 @@ def _pick_default_spider() -> str:
         return "mediahub_zhetian"
 
 
+_WARM_STARTED = False
+
+
+def _warm_loop() -> None:
+    """后台预热：启动后把各分类前 2 页的列表和海报缓存都填好 —— 用户翻页时命中缓存，秒出。"""
+    global _WARM_STARTED
+    if _WARM_STARTED:
+        return
+    _WARM_STARTED = True
+    time.sleep(4)
+    while True:
+        try:
+            base = "http://127.0.0.1:%d" % PORT
+            classes = get_classes()
+            for idx in range(1, len(classes) + 1):
+                for pg in (1, 2):
+                    try:
+                        handle_vod({"ac": ["videolist"], "t": [str(idx)], "pg": [str(pg)]}, base)
+                    except Exception as exc:
+                        print("[host] 预热失败 t=%s pg=%s: %s" % (idx, pg, exc))
+            try:
+                handle_vod({"ac": ["list"]}, base)
+            except Exception:
+                pass
+            print("[host] 预热完成（分类 %d 个）" % len(classes))
+        except Exception as exc:
+            print("[host] 预热循环异常: %s" % exc)
+        time.sleep(300)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     global PORT, HOST, SPIDER
     parser = argparse.ArgumentParser(description="MediaHub 资源库 · TVBox CMS JSON 本地宿主")
@@ -1370,6 +1400,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # 后台预热 spider jar（第一次请求 /spider.jar 时就不用等下载）
     threading.Thread(target=get_spider_jar, daemon=True).start()
+    threading.Thread(target=_warm_loop, daemon=True).start()
 
     print("=" * 62)
     print("MediaHub 资源库 · 本地宿主已启动（爬虫: %s）" % type(SPIDER).__name__)
