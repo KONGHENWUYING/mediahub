@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import importlib
 import importlib.util
+import copy
 import json
 import os
 import queue
@@ -774,6 +775,32 @@ def _is_collection_name(name: str) -> bool:
     return any(h in low for h in _COLLECTION_HINTS)
 
 
+def _poster_lookup_key(it: Dict[str, Any]) -> Tuple[str, str]:
+    """海报查询用的 (标题, 年份)：用原始 vod_name（_poster_name 会清坏 [4K] 类标题）。"""
+    raw_name = str(it.get("vod_name", "") or "").strip()
+    title = raw_name or _poster_name(it, limit=0)
+    year = str(it.get("vod_year", "") or "")
+    if not year:
+        matched = re.search(r"(?:19|20)\d{2}", raw_name)
+        year = matched.group(0) if matched else ""
+    return title, year
+
+
+def _reposter(items: List[Any], base: str) -> List[Any]:
+    """缓存响应复用时，按当前海报缓存把文字封面升级成海报（纯内存查，很快）。"""
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        pic = str(it.get("vod_pic", "") or "")
+        if "/cover.png" not in pic:
+            continue
+        title, year = _poster_lookup_key(it)
+        durl = _douban_peek(title, year) if title else ""
+        if durl and base:
+            it["vod_pic"] = base + "/img?u=" + urllib.parse.quote(durl, safe="")
+    return items
+
+
 def _with_poster(items: List[Any], base: str = "") -> List[Any]:
     """给缺封面的条目补海报：
     1) 查内存缓存（有就用 /img 代理海报）；
@@ -909,7 +936,49 @@ def resolve_play(play_id: str, flag: str = "") -> str:
     return ""
 
 
+_VOD_CACHE: Dict[str, Tuple[float, Any]] = {}
+_VOD_CACHE_TTL = 600.0
+_VOD_CACHE_LOCK = threading.Lock()
+
+
+def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
+    return "ac=%s|pg=%s|t=%s|wd=%s|ids=%s" % (
+        _first(qs, "ac", default="list").lower(),
+        _to_int(_first(qs, "pg", "page", default="1"), 1),
+        _first(qs, "t", "tid", "type"),
+        _first(qs, "wd", "keyword", "k", "key"),
+        _first(qs, "ids", "id"),
+    )
+
+
+def _warm_one(qs: Dict[str, List[str]]) -> None:
+    """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。"""
+    data = _handle_vod_core(qs, "{BASE}")
+    with _VOD_CACHE_LOCK:
+        _VOD_CACHE[_vod_cache_key(qs)] = (time.time(), copy.deepcopy(data))
+
+
 def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
+    """CMS 接口响应缓存（10 分钟）：翻页/重进秒回。base_url 用 {BASE} 占位，避免缓存绑定 host。"""
+    key = _vod_cache_key(qs)
+    now = time.time()
+    with _VOD_CACHE_LOCK:
+        hit = _VOD_CACHE.get(key)
+        if hit and (now - hit[0]) < _VOD_CACHE_TTL:
+            data = copy.deepcopy(hit[1])
+            _reposter(data.get("list") or [], base_url)
+            return data
+    data = _handle_vod_core(qs, base_url)
+    with _VOD_CACHE_LOCK:
+        _VOD_CACHE[key] = (now, copy.deepcopy(data))
+        if len(_VOD_CACHE) > 600:
+            for k in list(_VOD_CACHE)[:250]:
+                del _VOD_CACHE[k]
+    _reposter(data.get("list") or [], base_url)
+    return data
+
+
+def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     ac = _first(qs, "ac", default="list").lower()
     page = max(1, _to_int(_first(qs, "pg", "page", default="1"), 1))
     ids = _first(qs, "ids", "id")
@@ -1233,9 +1302,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api.php/provide/vod":
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
                 proto = self.headers.get("X-Forwarded-Proto") or "http"
-                data = handle_vod(qs, "%s://%s" % (proto, host))
+                base = "%s://%s" % (proto, host)
+                data = handle_vod(qs, "{BASE}")
                 data.pop("_search", None)
-                self._send_json(data)
+                body = json.dumps(data, ensure_ascii=False).replace("{BASE}", base).encode("utf-8")
+                self._send(body, "application/json; charset=utf-8")
                 return
             if path == "/play":
                 play_id = _first(qs, "e", "id", default="")
@@ -1357,16 +1428,16 @@ def _warm_loop() -> None:
     time.sleep(4)
     while True:
         try:
-            base = "http://127.0.0.1:%d" % PORT
+            base = "{BASE}"
             classes = get_classes()
             for idx in range(1, len(classes) + 1):
-                for pg in (1, 2):
+                for pg in (1, 2, 3):
                     try:
-                        handle_vod({"ac": ["videolist"], "t": [str(idx)], "pg": [str(pg)]}, base)
+                        _warm_one({"ac": ["videolist"], "t": [str(idx)], "pg": [str(pg)]})
                     except Exception as exc:
                         print("[host] 预热失败 t=%s pg=%s: %s" % (idx, pg, exc))
             try:
-                handle_vod({"ac": ["list"]}, base)
+                _warm_one({"ac": ["list"]})
             except Exception:
                 pass
             print("[host] 预热完成（分类 %d 个）" % len(classes))
