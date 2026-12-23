@@ -291,7 +291,7 @@ def _douban_candidates(title: str) -> List[str]:
     def clean(x: Any) -> str:
         t = str(x or "")
         t = t.replace("_", " ")
-        t = re.sub(r"[【\[\(（].*$", "", t)            # 第一个括号（含）之后全砍
+        t = re.sub(r"[【\[\(（『「［].*$", "", t)        # 第一个括号/书名号（含）之后全砍
         t = re.sub(r"\s+", " ", t)
         return t.strip(" .-_·:：")
 
@@ -305,12 +305,15 @@ def _douban_candidates(title: str) -> List[str]:
             return
         out.append(t)
 
-    # 反复剥开头：序号（110. / Top084. / 序号010.）+ 字幕组标签（[LoliHouse] / 【AYWDXNH】）
+    # 中文之间夹的点去掉（凡.人.修.仙.传 → 凡人修仙传）
+    raw = re.sub(r"(?<=[\u4e00-\u9fff])[.．\s]*(?=[\u4e00-\u9fff])", "", raw)
+    # 反复剥开头：序号（110. / Top084. / 序号010.）+ 字幕组标签（[LoliHouse] / 【AYWDXNH】）+ 单字母前缀（F- / X.）
     text0 = raw
     for _ in range(4):
         before = text0
         text0 = re.sub(r"^(?:[A-Za-z\u4e00-\u9fff]{1,6})?\s*\d{1,4}\s*[.、\-_)]\s*", "", text0)
         text0 = re.sub(r"^(?:[\[【(（][^\]】）)]*[\]】）)]\s*)+", "", text0)
+        text0 = re.sub(r"^[A-Za-z]{1,2}\s*[-—._]\s*(?=[\u4e00-\u9fff])", "", text0)
         if text0 == before:
             break
     step1 = text0.strip()
@@ -345,6 +348,12 @@ def _douban_candidates(title: str) -> List[str]:
             spaced = re.sub(r"\s+", " ", spaced).strip()
             add(spaced)
             add(re.sub(r"\s+S\d{1,2}(\s|$)", " ", spaced).strip())
+    # 去掉结尾数字/季数（飞驰人生1-3 → 飞驰人生；某剧 第一季 → 某剧）
+    for cand in list(out):
+        bare = re.sub(r"\s*\d+\s*(?:[-–~～至]\s*\d+)?\s*$", "", cand).strip()
+        bare = re.sub(r"\s*第[一二三四五六七八九十\d]+季\s*$", "", bare).strip()
+        if bare and bare != cand:
+            add(bare)
     # 去掉结尾的季标记（S02/S01）和英文名点号后面的部分，再各加一个候选
     for cand in list(out):
         bare = re.sub(r"\s+S\d{1,2}\s*$", "", cand).strip()
@@ -353,6 +362,14 @@ def _douban_candidates(title: str) -> List[str]:
         head = cand.split(".")[0].strip()
         if head and head != cand and len(head) >= 2:
             add(head)
+    # 纯英文候选：点号换成空格，取年份/技术词之前的一段（The.End.Of.Oak.Street.2026 → The End Of Oak Street）
+    sp_all = raw.replace(".", " ").replace("_", " ")
+    for mm in re.finditer(r"[A-Za-z][A-Za-z'& ]{2,}", sp_all):
+        seg = mm.group(0).strip()
+        seg = re.split(r"\b(?:2160p|1080p|720p|4k|uhd|web|bluray|blu-ray|remux|hdr10\+?|hdr|hevc|h26[45]|x26[45]|10bit|ddp|dts|atmos|aac|amzn|nf|hdtv|20\d{2}|19\d{2})\b", seg, flags=re.I)[0]
+        seg = re.sub(r"\s+", " ", seg).strip(" -_")
+        if len(seg) >= 4:
+            add(seg)
     # 过滤掉没用的候选：只剩 “合集/系列/全集” 或纯分辨率词（1080p、4K…）
     junk_words = ("合集", "系列", "全集", "合辑", "套装", "序号")
     out = [c for c in out if not any(w in c for w in junk_words)]
@@ -478,10 +495,10 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
                 if score > best_score:
                     best_score, best_path = score, path
             if best_path and best_score >= 1:
-                return "https://image.tmdb.org/t/p/w500" + best_path
+                return "https://image.tmdb.org/t/p/w342" + best_path
             if first_path and len(q) >= 4:
                 # 打分全 0（如罗马字 ↔ 中文译名）时，接受 TMDB 的相关度首条（短词不做兜底）
-                return "https://image.tmdb.org/t/p/w500" + first_path
+                return "https://image.tmdb.org/t/p/w342" + first_path
         except Exception as exc:
             _TMDB_ERR = "%s: %s" % (type(exc).__name__, str(exc)[:120])
             continue
@@ -1085,12 +1102,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send(self, body: bytes, content_type: str, status: int = 200, max_age: int = 0) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-store")
+        if max_age > 0:
+            self.send_header("Cache-Control", "public, max-age=%d" % int(max_age))
+        else:
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -1243,7 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
                 title = _first(qs, "t", "text", "title", default="")
                 data = _make_cover(title[:40])
                 if data:
-                    self._send(data, "image/png")
+                    self._send(data, "image/png", max_age=86400 * 7)
                 else:
                     self._send_json({"code": 0, "msg": "cover unavailable", "err": _COVER_ERR}, 500)
                 return
@@ -1251,7 +1271,7 @@ class Handler(BaseHTTPRequestHandler):
                 img_url = _first(qs, "u", "url", default="")
                 data, ctype = _fetch_image(img_url)
                 if data:
-                    self._send(data, ctype)
+                    self._send(data, ctype, max_age=86400 * 7)
                 else:
                     self._send_json({"code": 0, "msg": "image unavailable"}, 502)
                 return
