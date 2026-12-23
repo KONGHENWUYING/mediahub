@@ -775,6 +775,9 @@ def _is_collection_name(name: str) -> bool:
     return any(h in low for h in _COLLECTION_HINTS)
 
 
+_FAST_BUILD = False   # 预热时置 True：跳过 1 秒同步预取，海报交给后台队列
+
+
 def _poster_lookup_key(it: Dict[str, Any]) -> Tuple[str, str]:
     """海报查询用的 (标题, 年份)：用原始 vod_name（_poster_name 会清坏 [4K] 类标题）。"""
     raw_name = str(it.get("vod_name", "") or "").strip()
@@ -831,7 +834,7 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
             if lookup_title and base:
                 pending.append((it, lookup_title, year))
     if pending:
-        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.0, workers=10)
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=(0.05 if _FAST_BUILD else 1.0), workers=10)
         for it, title, year in pending:
             durl = _douban_peek(title, year)
             if durl:
@@ -977,7 +980,12 @@ def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
 
 def _warm_one(qs: Dict[str, List[str]]) -> None:
     """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。"""
-    data = _handle_vod_core(qs, "{BASE}")
+    global _FAST_BUILD
+    _FAST_BUILD = True
+    try:
+        data = _handle_vod_core(qs, "{BASE}")
+    finally:
+        _FAST_BUILD = False
     with _VOD_CACHE_LOCK:
         _VOD_CACHE[_vod_cache_key(qs)] = (time.time(), copy.deepcopy(data))
 
@@ -1045,6 +1053,13 @@ def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, 
         except Exception as exc:
             print("[host] 分类失败 %s: %s" % (tid, exc))
             result = {}
+        if not _as_list(result) and page > 1:
+            # 上游偶发失败会返回空列表 → 播放器会以为「没有更多数据」，重试一次
+            time.sleep(0.6)
+            try:
+                result = SPIDER.categoryContent(tid, str(page), False, {})
+            except Exception:
+                pass
         items = _with_poster(_as_list(result), base_url)
         pagecount, total, limit = _paging_from(result, page, len(items))
         response = _wrap_list(items, page, pagecount, total, limit)
@@ -1457,7 +1472,7 @@ def _warm_loop() -> None:
             base = "{BASE}"
             classes = get_classes()
             for idx in range(1, len(classes) + 1):
-                for pg in (1, 2, 3):
+                for pg in (1, 2, 3, 4, 5, 6):
                     try:
                         _warm_one({"ac": ["videolist"], "t": [str(idx)], "pg": [str(pg)]})
                     except Exception as exc:
