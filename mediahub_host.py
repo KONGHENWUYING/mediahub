@@ -284,24 +284,47 @@ _DOUBAN_UA_MOBILE = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.3
 
 
 def _douban_candidates(title: str) -> List[str]:
-    """给一个标题生成几个候选查询词（应对 中英混排 / 括号 / 年份 / 后缀）。"""
-    s = str(title or "").strip()
+    """把脏标题（带序号/画质/字幕组/年份/括号）提炼成几个可搜的候选词。"""
+    raw = str(title or "").strip()
     out: List[str] = []
 
-    def add(x: Any) -> None:
-        t = re.sub(r"\s+", " ", str(x or "")).strip(" .-_·")
-        if t and t not in out:
-            out.append(t)
+    def clean(x: Any) -> str:
+        t = str(x or "")
+        t = t.replace("_", " ")
+        t = re.sub(r"[【\[\(（].*$", "", t)            # 第一个括号（含）之后全砍
+        t = re.sub(r"\s+", " ", t)
+        return t.strip(" .-_·:：")
 
-    add(s)
-    add(re.split(r"[【\[(（]", s)[0])                      # 括号前
-    add(re.split(r"(?:19|20)\d{2}", s)[0])                 # 年份前
-    add(re.split(r"\s+", s)[0])                             # 第一个词
-    m = re.search(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9A-Za-z ]{0,24}", s)
+    def add(x: Any) -> None:
+        t = clean(x)
+        if len(t) < 2 or t in out:
+            return
+        if re.fullmatch(r"[0-9]+", t):                 # 纯数字（110、2026）→ 不要
+            return
+        if re.fullmatch(r"[A-Za-z0-9 .\-]+", t) and len(t) < 3:
+            return
+        out.append(t)
+
+    step1 = re.sub(r"^(?:[A-Za-z]{1,5})?\s*\d{1,4}\s*[.、\-_)]\s*", "", raw)   # 去掉开头 110. / Top084 / 5-
+    step1 = re.sub(r"^[\[【(（\s]+", "", step1)                                  # 去掉开头残留的括号
+    add(step1)
+    step2 = clean(step1)
+    add(step2)
+    add(re.split(r"(?:19|20)\d{2}", step2)[0])                       # 年份前
+    m = re.search(r"[\u4e00-\u9fff][\u4e00-\u9fff·：: ]{1,20}", step2)   # 第一段中文
     if m:
-        add(m.group(0))                                     # 第一段中文
-    add(re.sub(r"(中文|国语|粤语|双语|中字|高清|未删减|无删减|完整版|全集|完结)$", "", s))
-    return [c for c in out if c][:6]
+        add(m.group(0))
+    m2 = re.search(r"[\u4e00-\u9fff]{2,12}", step2)                  # 连续中文（不带空格）
+    if m2:
+        add(m2.group(0))
+    # 中文 + 紧随的英文译名（如 “泥面人 Clayface”“重庆森林 Chungking Express”）
+    m3 = re.search(r"([\u4e00-\u9fff][\u4e00-\u9fff·：: ]{1,16}\s+[A-Za-z][A-Za-z0-9'&.:\- ]{1,30})", step2)
+    if m3:
+        add(m3.group(1))
+    add(re.sub(r"(中文|国语|粤语|双语|中字|高清|未删减|无删减|完整版|全集|完结)$", "", step2))
+    # 短候选优先：更干净、命中率更高（“重庆森林” 优先于 “Top084 重庆森林 Chungking Express ...”）
+    out.sort(key=lambda x: (len(x), x))
+    return out[:5]
 
 
 def _douban_suggest(query: str, year: str = "", attempts: int = 2) -> str:
@@ -375,7 +398,8 @@ _TMDB_ERR = ""
 
 
 def _tmdb_lookup(title: str, year: str = "") -> str:
-    """用 TMDB 搜海报（中文片名走 language=zh-CN）；未配置 TMDB_TOKEN 时返回 ''。"""
+    """用 TMDB 搜海报（中文片名走 language=zh-CN）；未配置 TMDB_TOKEN 时返回 ''。
+    带相似度打分，避免 “110” 这类词匹配到无关影片。"""
     global _TMDB_ERR
     if not _TMDB_TOKEN:
         _TMDB_ERR = "no token"
@@ -383,6 +407,7 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
     q = str(title or "").strip()
     if not q:
         return ""
+    ql = q.lower().strip()
     for base in _TMDB_BASES:
         try:
             url = ("%s/search/multi?api_key=%s&query=%s&language=zh-CN"
@@ -391,23 +416,30 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
             with urllib.request.urlopen(req, timeout=8) as r:
                 data = json.loads(r.read().decode("utf-8", "ignore") or "{}")
             results = data.get("results") or [] if isinstance(data, dict) else []
-            picked = ""
+            best_score = 0
+            best_path = ""
             for it in results:
                 if not isinstance(it, dict):
                     continue
                 path = str(it.get("poster_path") or "")
                 if not path.startswith("/"):
                     continue
+                name = str(it.get("title") or it.get("name") or "").strip()
+                nl = name.lower()
                 date = str(it.get("release_date") or it.get("first_air_date") or "")
-                if not picked:
-                    picked = path
+                score = 0
+                if nl and nl == ql:
+                    score += 4
+                elif nl and (nl in ql or ql in nl):
+                    score += 2
+                elif nl and len(nl) >= 2 and any(tok and tok in nl for tok in ql.split()):
+                    score += 1
                 if year and date[:4] == str(year):
-                    return "https://image.tmdb.org/t/p/w500" + path
-                name = str(it.get("title") or it.get("name") or "")
-                if name and name == q and not picked:
-                    picked = path
-            if picked:
-                return "https://image.tmdb.org/t/p/w500" + picked
+                    score += 2
+                if score > best_score:
+                    best_score, best_path = score, path
+            if best_path and best_score >= 1:
+                return "https://image.tmdb.org/t/p/w500" + best_path
         except Exception as exc:
             _TMDB_ERR = "%s: %s" % (type(exc).__name__, str(exc)[:120])
             continue
