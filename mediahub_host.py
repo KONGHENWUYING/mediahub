@@ -941,6 +941,30 @@ _VOD_CACHE_TTL = 600.0
 _VOD_CACHE_LOCK = threading.Lock()
 
 
+_REFRESHING: Dict[str, float] = {}
+
+
+def _spawn_refresh(qs: Dict[str, List[str]], key: str) -> None:
+    """后台刷新一个缓存项（同一 key 最多一个刷新线程，60 秒内不重复）。"""
+    now = time.time()
+    with _VOD_CACHE_LOCK:
+        last = _REFRESHING.get(key)
+        if last and (now - last) < 60:
+            return
+        _REFRESHING[key] = now
+
+    def _run() -> None:
+        try:
+            _warm_one(qs)
+        except Exception as exc:
+            print("[host] 后台刷新失败 %s: %s" % (key[:40], exc))
+        finally:
+            with _VOD_CACHE_LOCK:
+                _REFRESHING.pop(key, None)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
     return "ac=%s|pg=%s|t=%s|wd=%s|ids=%s" % (
         _first(qs, "ac", default="list").lower(),
@@ -964,10 +988,12 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     now = time.time()
     with _VOD_CACHE_LOCK:
         hit = _VOD_CACHE.get(key)
-        if hit and (now - hit[0]) < _VOD_CACHE_TTL:
-            data = copy.deepcopy(hit[1])
-            _reposter(data.get("list") or [], base_url)
-            return data
+    if hit:
+        if (now - hit[0]) >= _VOD_CACHE_TTL:
+            _spawn_refresh(qs, key)          # 过期：先回旧数据，后台刷新（stale-while-revalidate）
+        data = copy.deepcopy(hit[1])
+        _reposter(data.get("list") or [], base_url)
+        return data
     data = _handle_vod_core(qs, base_url)
     with _VOD_CACHE_LOCK:
         _VOD_CACHE[key] = (now, copy.deepcopy(data))
@@ -1465,6 +1491,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             SPIDER = _load_spider("mediahub_zhetian")
         else:
             raise
+
+    # 缩短爬虫网络重试：15s × 3 次（最坏 45 秒）会把翻页拖死，改成 10s × 2 次
+    try:
+        cfg = getattr(SPIDER, "config", None)
+        if cfg is not None and hasattr(cfg, "set"):
+            cfg.set("retry", "timeout", value=10)
+            cfg.set("retry", "max_retries", value=2)
+    except Exception:
+        pass
 
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
