@@ -944,6 +944,7 @@ _VOD_CACHE_TTL = 600.0
 _VOD_CACHE_LOCK = threading.Lock()
 
 
+_HOT_CLASSES: Dict[str, float] = {}   # 最近被访问过的分类 tid -> 时间
 _REFRESHING: Dict[str, float] = {}
 
 
@@ -966,6 +967,22 @@ def _spawn_refresh(qs: Dict[str, List[str]], key: str) -> None:
                 _REFRESHING.pop(key, None)
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+def _prefetch_next(qs: Dict[str, List[str]]) -> None:
+    """看完第 N 页时，后台把第 N+1、N+2 页也抓出来 —— 用户一直往下滑都不会卡。"""
+    if not _first(qs, "t", "tid", "type"):
+        return
+    pg = _to_int(_first(qs, "pg", "page", default="1"), 1)
+    for step in (1, 2, 3):
+        nxt = dict(qs)
+        nxt["pg"] = [str(pg + step)]
+        nxt.pop("page", None)
+        k = _vod_cache_key(nxt)
+        with _VOD_CACHE_LOCK:
+            if k in _VOD_CACHE:
+                continue
+        _spawn_refresh(nxt, k)
 
 
 def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
@@ -994,11 +1011,15 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     """CMS 接口响应缓存（10 分钟）：翻页/重进秒回。base_url 用 {BASE} 占位，避免缓存绑定 host。"""
     key = _vod_cache_key(qs)
     now = time.time()
+    _hot_tid = _first(qs, "t", "tid", "type")
+    if _hot_tid:
+        _HOT_CLASSES[str(_hot_tid)] = now
     with _VOD_CACHE_LOCK:
         hit = _VOD_CACHE.get(key)
     if hit:
         if (now - hit[0]) >= _VOD_CACHE_TTL:
             _spawn_refresh(qs, key)          # 过期：先回旧数据，后台刷新（stale-while-revalidate）
+        _prefetch_next(qs)                   # 顺手把后两页也备好（无限下滑）
         data = copy.deepcopy(hit[1])
         _reposter(data.get("list") or [], base_url)
         return data
@@ -1009,6 +1030,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
             for k in list(_VOD_CACHE)[:250]:
                 del _VOD_CACHE[k]
     _reposter(data.get("list") or [], base_url)
+    _prefetch_next(qs)          # 新抓的这一页看完了 → 提前备好后面两页
     return data
 
 
@@ -1469,22 +1491,24 @@ def _warm_loop() -> None:
     time.sleep(4)
     while True:
         try:
-            base = "{BASE}"
-            classes = get_classes()
-            for idx in range(1, len(classes) + 1):
-                for pg in (1, 2, 3, 4, 5, 6):
+            now = time.time()
+            hot = [k for k, v in list(_HOT_CLASSES.items()) if (now - v) < 1800]
+            if not hot:
+                hot = ["1", "22", "23"]          # 没人访问时默认预热：最新资源 / 1080p / 4K
+            for tid in hot[:4]:
+                for pg in range(1, 9):
                     try:
-                        _warm_one({"ac": ["videolist"], "t": [str(idx)], "pg": [str(pg)]})
+                        _warm_one({"ac": ["videolist"], "t": [str(tid)], "pg": [str(pg)]})
                     except Exception as exc:
-                        print("[host] 预热失败 t=%s pg=%s: %s" % (idx, pg, exc))
+                        print("[host] 预热失败 t=%s pg=%s: %s" % (tid, pg, exc))
             try:
                 _warm_one({"ac": ["list"]})
             except Exception:
                 pass
-            print("[host] 预热完成（分类 %d 个）" % len(classes))
+            print("[host] 预热完成（热门分类 %s）" % ",".join(hot[:4]))
         except Exception as exc:
             print("[host] 预热循环异常: %s" % exc)
-        time.sleep(300)
+        time.sleep(240)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
