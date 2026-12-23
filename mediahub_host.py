@@ -338,6 +338,13 @@ def _douban_candidates(title: str) -> List[str]:
         add(flat)
         add(re.split(r"(?:19|20)\d{2}", flat)[0])
         add(re.sub(r"(DVD|HDTV|BluRay|REMUX|4K|1080P|720P).*$", "", flat, flags=re.I))
+    # 点号分隔的英文名（He.He.Xun.Yuan.S01）→ 空格版 + 去季标记版
+    for cand in list(out):
+        if "." in cand:
+            spaced = cand.replace(".", " ")
+            spaced = re.sub(r"\s+", " ", spaced).strip()
+            add(spaced)
+            add(re.sub(r"\s+S\d{1,2}(\s|$)", " ", spaced).strip())
     # 去掉结尾的季标记（S02/S01）和英文名点号后面的部分，再各加一个候选
     for cand in list(out):
         bare = re.sub(r"\s+S\d{1,2}\s*$", "", cand).strip()
