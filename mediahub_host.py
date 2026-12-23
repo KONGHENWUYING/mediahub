@@ -488,6 +488,26 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
     return ""
 
 
+def _tmdb_lookup_any(candidates: List[str], year: str = "") -> str:
+    """并行问 TMDB（最多 4 个候选词），谁先命中用谁 —— 省掉串行等待。"""
+    if not _TMDB_TOKEN or not candidates:
+        return ""
+    try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+            futures = [pool.submit(_tmdb_lookup, c, year) for c in candidates[:4]]
+            for fut in as_completed(futures):
+                try:
+                    hit = fut.result()
+                except Exception:
+                    hit = ""
+                if hit:
+                    return hit
+    except Exception as exc:
+        print("[host] TMDB 并行查询失败: %s" % exc)
+    return ""
+
+
 def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
     """查海报：TMDB(有 token) → 豆瓣(多候选 suggest → rexxar) → 空。整条限时 budget 秒。"""
     key = str(title or "").strip()
@@ -507,13 +527,9 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
     img_url = ""
     candidates = _douban_candidates(key)
     deadline = time.monotonic() + max(1.0, float(budget or 4.0))
+    cut_off = False
     if _TMDB_TOKEN:
-        for cand in candidates[:4]:
-            if time.monotonic() > deadline:
-                break
-            img_url = _tmdb_lookup(cand, year)
-            if img_url:
-                break
+        img_url = _tmdb_lookup_any(candidates, year)
     if img_url:
         with _DOUBAN_LOCK:
             _DOUBAN_CACHE[cache_key] = (now, img_url)
@@ -521,19 +537,26 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
 
     for cand in candidates:
         if time.monotonic() > deadline:
+            cut_off = True
             break
         img_url = _douban_suggest(cand, year, attempts=1)
         if img_url:
             break
-    if not img_url and time.monotonic() < deadline:
+    if not img_url and not cut_off and time.monotonic() < deadline:
         for cand in candidates[:2]:
             if time.monotonic() > deadline:
+                cut_off = True
                 break
             img_url = _douban_rexxar(cand, year)
             if img_url:
                 break
-    with _DOUBAN_LOCK:
-        _DOUBAN_CACHE[cache_key] = (now, img_url)
+    if img_url:
+        with _DOUBAN_LOCK:
+            _DOUBAN_CACHE[cache_key] = (now, img_url)
+    elif not cut_off:
+        # 只有「确实查完没查到」才记负缓存；因超时被打断的下次还能重试
+        with _DOUBAN_LOCK:
+            _DOUBAN_CACHE[cache_key] = (now, "")
     return img_url
 
 
