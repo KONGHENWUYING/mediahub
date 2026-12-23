@@ -323,6 +323,28 @@ def _douban_candidates(title: str) -> List[str]:
     if m3:
         add(m3.group(1))
     add(re.sub(r"(中文|国语|粤语|双语|中字|高清|未删减|无删减|完整版|全集|完结)$", "", step2))
+    # 合集/系列：去掉“合集/系列/全N部/全集…”后用核心名去搜 → 合集显示代表/第一部作品的海报
+    flat = re.sub(r"[【\[（(]", " ", raw)
+    flat = re.sub(r"[】\]）)]", " ", flat)
+    flat = re.sub(r"(合集|系列|全集|合辑|套装|全\s*\d+\s*部|\d+\s*部全|\d+\s*部|全\s*\d+\s*集|\d+\s*集)", " ", flat)
+    flat = re.sub(r"\s+", " ", flat).strip(" .-_·")
+    if flat and flat != raw:
+        add(flat)
+        add(re.split(r"(?:19|20)\d{2}", flat)[0])
+        add(re.sub(r"(DVD|HDTV|BluRay|REMUX|4K|1080P|720P).*$", "", flat, flags=re.I))
+    # 去掉结尾的季标记（S02/S01）和英文名点号后面的部分，再各加一个候选
+    for cand in list(out):
+        bare = re.sub(r"\s+S\d{1,2}\s*$", "", cand).strip()
+        if bare and bare != cand:
+            add(bare)
+        head = cand.split(".")[0].strip()
+        if head and head != cand and len(head) >= 2:
+            add(head)
+    # 过滤掉没用的候选：只剩 “合集/系列/全集” 或纯分辨率词（1080p、4K…）
+    junk_words = ("合集", "系列", "全集", "合辑", "套装")
+    out = [c for c in out if not any(w in c for w in junk_words)]
+    tech_only = re.compile(r"^[\s\d×()xX*\-]*(?:4k|8k|1080p|720p|480p|uhd|hdr|dv|remux|bluray)?[\s\d×()xX*\-]*$", re.I)
+    out = [c for c in out if c and not tech_only.match(c)]
     # 短候选优先：更干净、命中率更高（“重庆森林” 优先于 “Top084 重庆森林 Chungking Express ...”）
     out.sort(key=lambda x: (len(x), x))
     return out[:5]
@@ -444,8 +466,8 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
                     best_score, best_path = score, path
             if best_path and best_score >= 1:
                 return "https://image.tmdb.org/t/p/w500" + best_path
-            if first_path:
-                # 打分全 0（如罗马字 ↔ 中文译名）时，接受 TMDB 的相关度首条
+            if first_path and len(q) >= 4:
+                # 打分全 0（如罗马字 ↔ 中文译名）时，接受 TMDB 的相关度首条（短词不做兜底）
                 return "https://image.tmdb.org/t/p/w500" + first_path
         except Exception as exc:
             _TMDB_ERR = "%s: %s" % (type(exc).__name__, str(exc)[:120])
@@ -715,11 +737,6 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
         # 查海报用「原始片名」生成候选词（_poster_name 会把 “[4K]…” 类杂项清坏）
         raw_name = str(it.get("vod_name", "") or "").strip()
         lookup_title = raw_name or title
-        if _is_collection_name(raw_name):
-            alt = _poster_url(it, base)
-            if alt:
-                it["vod_pic"] = alt
-            continue
         year = str(it.get("vod_year", "") or "")
         if not year:
             matched = re.search(r"(?:19|20)\d{2}", raw_name)
