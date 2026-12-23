@@ -420,8 +420,11 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
 
     img_url = ""
     candidates = _douban_candidates(key)
+    deadline = time.monotonic() + max(1.0, float(budget or 4.0))
     if _TMDB_TOKEN:
         for cand in candidates[:4]:
+            if time.monotonic() > deadline:
+                break
             img_url = _tmdb_lookup(cand, year)
             if img_url:
                 break
@@ -430,7 +433,6 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
             _DOUBAN_CACHE[cache_key] = (now, img_url)
         return img_url
 
-    deadline = time.monotonic() + max(1.0, float(budget or 4.0))
     for cand in candidates:
         if time.monotonic() > deadline:
             break
@@ -447,6 +449,56 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
     with _DOUBAN_LOCK:
         _DOUBAN_CACHE[cache_key] = (now, img_url)
     return img_url
+
+
+def _douban_peek(title: str, year: str = "") -> str:
+    """只读缓存（绝不联网、不排后台队）。"""
+    key = str(title or "").strip()
+    if not key:
+        return ""
+    cache_key = key + "|" + str(year or "")
+    now = time.time()
+    with _DOUBAN_LOCK:
+        hit = _DOUBAN_CACHE.get(cache_key)
+        if hit:
+            if hit[1]:
+                return hit[1] if (now - hit[0]) < _DOUBAN_TTL else ""
+            if (now - hit[0]) < 300:
+                return ""
+    return ""
+
+
+def _douban_prefetch(pairs: List[Tuple[str, str]], budget: float = 2.0, workers: int = 6) -> None:
+    """同步预取：并行查一批 (标题, 年份)，最多等 budget 秒；查到的进缓存，没查完的进后台队列。"""
+    todo: List[Tuple[str, str]] = []
+    seen = set()
+    for t, y in pairs:
+        key = str(t or "").strip()
+        if not key:
+            continue
+        ck = key + "|" + str(y or "")
+        if ck in seen:
+            continue
+        seen.add(ck)
+        now = time.time()
+        with _DOUBAN_LOCK:
+            hit = _DOUBAN_CACHE.get(ck)
+            if hit and (hit[1] or (now - hit[0]) < 300):
+                continue
+        todo.append((key, y))
+    if not todo:
+        return
+    try:
+        from concurrent.futures import ThreadPoolExecutor, wait as _wait
+        pool = ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(todo))))
+        futures = [pool.submit(_douban_lookup, t, y, 2.0) for (t, y) in todo]
+        _wait(futures, timeout=max(0.5, float(budget)))
+        pool.shutdown(wait=False)
+    except Exception as exc:
+        print("[host] 海报预取异常: %s" % exc)
+    left = [(t, y) for (t, y) in todo if not _douban_peek(t, y)]
+    if left:
+        _douban_warm(left)
 
 
 def _douban_cached(title: str, year: str = "") -> str:
@@ -564,10 +616,11 @@ def _poster_url(vod: Dict[str, Any], base: str = "") -> str:
 
 
 def _with_poster(items: List[Any], base: str = "") -> List[Any]:
-    """给缺封面的条目补海报（非阻塞）：
-    命中豆瓣缓存 → 用同源 /img 代理；没命中 → 先给文字封面并把标题丢进后台队列，
-    后台查完写进缓存，下次列表请求就是豆瓣海报。"""
-    misses: List[Tuple[str, str]] = []
+    """给缺封面的条目补海报：
+    1) 查内存缓存（有就用 /img 代理海报）；
+    2) 没命中 → 先给文字封面，并**同步预取 2 秒**（并行查），能查到的当场替换成海报；
+    3) 2 秒还没查完的丢后台队列，下次请求就到位。"""
+    pending: List[Tuple[Dict[str, Any], str, str]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
@@ -579,7 +632,7 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
         if not year:
             matched = re.search(r"(?:19|20)\d{2}", str(it.get("vod_name", "")))
             year = matched.group(0) if matched else ""
-        durl = _douban_cached(title, year) if title else ""
+        durl = _douban_peek(title, year) if title else ""
         if durl and base:
             it["vod_pic"] = base + "/img?u=" + urllib.parse.quote(durl, safe="")
         else:
@@ -587,9 +640,13 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
             if alt:
                 it["vod_pic"] = alt
             if title and base:
-                misses.append((title, year))
-    if misses:
-        _douban_warm(misses)
+                pending.append((it, title, year))
+    if pending:
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=3.0, workers=8)
+        for it, title, year in pending:
+            durl = _douban_peek(title, year)
+            if durl:
+                it["vod_pic"] = base + "/img?u=" + urllib.parse.quote(durl, safe="")
     return items
 
 
