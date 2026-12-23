@@ -305,9 +305,15 @@ def _douban_candidates(title: str) -> List[str]:
             return
         out.append(t)
 
-    step0 = re.sub(r"^(?:[\[【][^\]】]*[\]】]\s*)+", "", raw)                 # 去掉开头 [LoliHouse] 这类字幕组标签
-    step1 = re.sub(r"^(?:[A-Za-z]{1,5})?\s*\d{1,4}\s*[.、\-_)]\s*", "", step0)   # 去掉开头 110. / Top084 / 5-
-    step1 = re.sub(r"^[\[【(（\s]+", "", step1)                                  # 去掉开头残留的括号
+    # 反复剥开头：序号（110. / Top084. / 序号010.）+ 字幕组标签（[LoliHouse] / 【AYWDXNH】）
+    text0 = raw
+    for _ in range(4):
+        before = text0
+        text0 = re.sub(r"^(?:[A-Za-z\u4e00-\u9fff]{1,6})?\s*\d{1,4}\s*[.、\-_)]\s*", "", text0)
+        text0 = re.sub(r"^(?:[\[【(（][^\]】）)]*[\]】）)]\s*)+", "", text0)
+        if text0 == before:
+            break
+    step1 = text0.strip()
     add(step1)
     step2 = clean(step1)
     add(step2)
@@ -341,7 +347,7 @@ def _douban_candidates(title: str) -> List[str]:
         if head and head != cand and len(head) >= 2:
             add(head)
     # 过滤掉没用的候选：只剩 “合集/系列/全集” 或纯分辨率词（1080p、4K…）
-    junk_words = ("合集", "系列", "全集", "合辑", "套装")
+    junk_words = ("合集", "系列", "全集", "合辑", "套装", "序号")
     out = [c for c in out if not any(w in c for w in junk_words)]
     tech_only = re.compile(r"^[\s\d×()xX*\-]*(?:4k|8k|1080p|720p|480p|uhd|hdr|dv|remux|bluray)?[\s\d×()xX*\-]*$", re.I)
     out = [c for c in out if c and not tech_only.match(c)]
