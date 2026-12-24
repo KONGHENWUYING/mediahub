@@ -683,7 +683,7 @@ def _get_lookup_pool():
         with _POOL_LOCK:
             if _LOOKUP_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _LOOKUP_POOL = ThreadPoolExecutor(max_workers=24)
+                _LOOKUP_POOL = ThreadPoolExecutor(max_workers=6)
     return _LOOKUP_POOL
 
 
@@ -693,8 +693,43 @@ def _get_tmdb_pool():
         with _POOL_LOCK:
             if _TMDB_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _TMDB_POOL = ThreadPoolExecutor(max_workers=32)
+                _TMDB_POOL = ThreadPoolExecutor(max_workers=10)
     return _TMDB_POOL
+
+
+_WARM_POOL = None
+
+
+def _get_warm_pool():
+    global _WARM_POOL
+    if _WARM_POOL is None:
+        with _POOL_LOCK:
+            if _WARM_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _WARM_POOL = ThreadPoolExecutor(max_workers=4)
+    return _WARM_POOL
+
+
+def _warm_posters_async(pairs: List[Tuple[str, str]]) -> None:
+    """预热用：把一批 (标题,年份) 丢给一个小线程池慢慢查（3 并发，带 inflight 去重）。"""
+    try:
+        pool = _get_warm_pool()
+        now = time.time()
+        with _DOUBAN_LOCK:
+            for (t, y) in pairs:
+                key = str(t or "").strip()
+                if not key:
+                    continue
+                ck = key + "|" + str(y or "")
+                hit = _DOUBAN_CACHE.get(ck)
+                if hit and (hit[1] or (now - hit[0]) < 300):
+                    continue
+                if _LOOKUP_INFLIGHT.get(ck) and (now - _LOOKUP_INFLIGHT[ck]) < 60:
+                    continue
+                _LOOKUP_INFLIGHT[ck] = now
+                pool.submit(_douban_lookup, key, y, 2.5)
+    except Exception as exc:
+        print("[host] 预热海报入队失败: %s" % exc)
 
 
 def _douban_prefetch(pairs: List[Tuple[str, str]], budget: float = 2.0, workers: int = 6) -> None:
@@ -1105,7 +1140,7 @@ def _warm_one(qs: Dict[str, List[str]]) -> None:
                 if title:
                     pairs.append((title, year))
         if pairs:
-            _douban_prefetch(pairs, budget=0.05)
+            _warm_posters_async(pairs)
     except Exception:
         pass
 
