@@ -893,7 +893,7 @@ def _fetch_image(url: str, referer: str = "") -> Tuple[bytes, str]:
     try:
         req = urllib.request.Request(u, headers={
             "User-Agent": _DOUBAN_UA, "Referer": referer or "https://movie.douban.com/"})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=6) as r:
             ctype = r.headers.get("Content-Type") or "image/jpeg"
             data = r.read()
     except Exception as exc:
@@ -1771,9 +1771,9 @@ def _emby_warm_covers(vods: List[Dict[str, Any]]) -> None:
         with _EMBY_WARM_LOCK:
             if _EMBY_WARM_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _EMBY_WARM_POOL = ThreadPoolExecutor(max_workers=8)
+                _EMBY_WARM_POOL = ThreadPoolExecutor(max_workers=2)
             pool = _EMBY_WARM_POOL
-        for u in urls[:30]:
+        for u in urls[:12]:
             pool.submit(_fetch_image, u)
     except Exception:
         pass
@@ -2717,16 +2717,11 @@ def _warm_loop() -> None:
             for idx in range(1, n_classes + 1):
                 tid = str(idx)
                 visited = (now - _HOT_CLASSES.get(tid, 0)) < 1800
-                limit = min(24, max(3, _DEEPEST_PAGE.get(tid, 0) + 4)) if visited else 3
+                limit = min(24, max(2, _DEEPEST_PAGE.get(tid, 0) + 4)) if visited else 1
                 for pg in range(1, limit + 1):
                     try:
                         _warm_one({"ac": ["videolist"], "t": [tid], "pg": [str(pg)]})
                         done += 1
-                        if pg == 1:   # 第 1 页：顺手把封面字节也提前拉好（Emby/影视仓来取时 0 秒）
-                            with _VOD_CACHE_LOCK:
-                                _h = _VOD_CACHE.get(_vod_cache_key({"ac": ["videolist"], "t": [tid], "pg": ["1"]}))
-                            if _h:
-                                _emby_warm_covers((_h[1] or {}).get("list") or [])
                     except Exception as exc:
                         print("[host] 预热失败 t=%s pg=%s: %s" % (tid, pg, exc))
             try:
@@ -2736,7 +2731,7 @@ def _warm_loop() -> None:
             print("[host] 预热完成（%d 个分类 / %d 页）" % (n_classes, done))
         except Exception as exc:
             print("[host] 预热循环异常: %s" % exc)
-        time.sleep(240)
+        time.sleep(420)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
