@@ -1365,6 +1365,26 @@ def get_easy_jar() -> Optional[bytes]:
         return None
 
 
+# 来自 xydh.fun 导航「影视资源」的可直连 CMS 源（实测有 /api.php/provide/vod/ 接口）
+_EXTRA_CMS_SITES = [
+    {
+        "key": "feikuai", "name": "飞快TV", "type": 1,
+        "api": "https://feikuai.in/api.php/provide/vod/",
+        "searchable": 1, "quickSearch": 1, "filterable": 0,
+    },
+    {
+        "key": "mj2046", "name": "美剧2046", "type": 1,
+        "api": "https://www.mj2046.cc/api.php/provide/vod/",
+        "searchable": 0, "quickSearch": 0, "filterable": 0,
+    },
+    {
+        "key": "bahaotv", "name": "八号影视", "type": 1,
+        "api": "https://www.bahaotv.com/api.php/provide/vod/",
+        "searchable": 0, "quickSearch": 0, "filterable": 0,
+    },
+]
+
+
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
     base = "%s://%s" % (proto, host_header)
     bundle = _easy_bundle()
@@ -1376,7 +1396,7 @@ def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]
         "searchable": 1,
         "quickSearch": 1,
         "filterable": 0,
-    }] + list(bundle.get("sites") or [])
+    }] + list(bundle.get("sites") or []) + list(_EXTRA_CMS_SITES)
     return {
         "spider": base + "/easyjar;md5;" + EASY_JAR_MD5,
         "sites": sites,
@@ -1409,8 +1429,8 @@ def build_tvbox_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
                 "searchable": 1,
                 "quickSearch": 1,
                 "filterable": 0,
-            }
-        ],
+            },
+        ] + list(_EXTRA_CMS_SITES),
         "lives": [],
         "parses": [],
         "flags": [],
