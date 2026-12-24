@@ -1720,7 +1720,7 @@ def _warm_loop() -> None:
             now = time.time()
             hot = [k for k, v in list(_HOT_CLASSES.items()) if (now - v) < 1800]
             if not hot:
-                hot = ["1", "22", "23"]          # 没人访问时默认预热：最新资源 / 1080p / 4K
+                hot = ["1", "2", "3"]            # 没人访问时默认预热：最新资源 / 1080p / 4K
             for tid in hot[:4]:
                 limit = min(24, max(8, _DEEPEST_PAGE.get(str(tid), 1) + 4))
                 for pg in range(1, limit + 1):
