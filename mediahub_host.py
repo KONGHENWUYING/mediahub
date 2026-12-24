@@ -507,20 +507,20 @@ def _tmdb_lookup(title: str, year: str = "") -> str:
 
 
 def _tmdb_lookup_any(candidates: List[str], year: str = "") -> str:
-    """并行问 TMDB（最多 4 个候选词），谁先命中用谁 —— 省掉串行等待。"""
+    """并行问 TMDB（最多 4 个候选词），谁先命中用谁（剩下的不阻塞，交给共享线程池慢慢跑完）。"""
     if not _TMDB_TOKEN or not candidates:
         return ""
     try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
-            futures = [pool.submit(_tmdb_lookup, c, year) for c in candidates[:4]]
-            for fut in as_completed(futures):
-                try:
-                    hit = fut.result()
-                except Exception:
-                    hit = ""
-                if hit:
-                    return hit
+        from concurrent.futures import as_completed
+        pool = _get_tmdb_pool()
+        futures = [pool.submit(_tmdb_lookup, c, year) for c in candidates[:4]]
+        for fut in as_completed(futures):
+            try:
+                hit = fut.result()
+            except Exception:
+                hit = ""
+            if hit:
+                return hit
     except Exception as exc:
         print("[host] TMDB 并行查询失败: %s" % exc)
     return ""
@@ -619,6 +619,32 @@ def _douban_peek(title: str, year: str = "") -> str:
     return ""
 
 
+_LOOKUP_POOL = None
+_TMDB_POOL = None
+_POOL_LOCK = threading.Lock()
+_LOOKUP_INFLIGHT: Dict[str, float] = {}
+
+
+def _get_lookup_pool():
+    global _LOOKUP_POOL
+    if _LOOKUP_POOL is None:
+        with _POOL_LOCK:
+            if _LOOKUP_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _LOOKUP_POOL = ThreadPoolExecutor(max_workers=8)
+    return _LOOKUP_POOL
+
+
+def _get_tmdb_pool():
+    global _TMDB_POOL
+    if _TMDB_POOL is None:
+        with _POOL_LOCK:
+            if _TMDB_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _TMDB_POOL = ThreadPoolExecutor(max_workers=16)
+    return _TMDB_POOL
+
+
 def _douban_prefetch(pairs: List[Tuple[str, str]], budget: float = 2.0, workers: int = 6) -> None:
     """同步预取：并行查一批 (标题, 年份)，最多等 budget 秒；查到的进缓存，没查完的进后台队列。"""
     todo: List[Tuple[str, str]] = []
@@ -640,11 +666,19 @@ def _douban_prefetch(pairs: List[Tuple[str, str]], budget: float = 2.0, workers:
     if not todo:
         return
     try:
-        from concurrent.futures import ThreadPoolExecutor, wait as _wait
-        pool = ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(todo))))
-        futures = [pool.submit(_douban_lookup, t, y, 2.0) for (t, y) in todo]
-        _wait(futures, timeout=max(0.5, float(budget)))
-        pool.shutdown(wait=False)
+        from concurrent.futures import wait as _wait
+        pool = _get_lookup_pool()
+        futures = []
+        now2 = time.time()
+        with _DOUBAN_LOCK:
+            for (t, y) in todo:
+                ck = t + "|" + str(y or "")
+                if _LOOKUP_INFLIGHT.get(ck) and (now2 - _LOOKUP_INFLIGHT[ck]) < 30:
+                    continue
+                _LOOKUP_INFLIGHT[ck] = now2
+                futures.append(pool.submit(_douban_lookup, t, y, 2.0))
+        if futures:
+            _wait(futures, timeout=max(0.3, float(budget)))
     except Exception as exc:
         print("[host] 海报预取异常: %s" % exc)
     left = [(t, y) for (t, y) in todo if not _douban_peek(t, y)]
@@ -804,7 +838,7 @@ def _reposter(items: List[Any], base: str) -> List[Any]:
     return items
 
 
-def _with_poster(items: List[Any], base: str = "") -> List[Any]:
+def _with_poster(items: List[Any], base: str = "", fast: bool = False) -> List[Any]:
     """给缺封面的条目补海报：
     1) 查内存缓存（有就用 /img 代理海报）；
     2) 没命中 → 先给文字封面，并**同步预取 2 秒**（并行查），能查到的当场替换成海报；
@@ -833,8 +867,8 @@ def _with_poster(items: List[Any], base: str = "") -> List[Any]:
                 it["vod_pic"] = alt
             if lookup_title and base:
                 pending.append((it, lookup_title, year))
-    if pending:
-        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=(0.05 if _FAST_BUILD else 1.0), workers=10)
+    if pending and not fast:
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.0, workers=10)
         for it, title, year in pending:
             durl = _douban_peek(title, year)
             if durl:
@@ -997,19 +1031,15 @@ def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
 
 
 def _warm_one(qs: Dict[str, List[str]]) -> None:
-    """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。上游失败(空列表)不写缓存。"""
-    global _FAST_BUILD
-    _FAST_BUILD = True
-    try:
-        data = None
-        for attempt in range(2):
-            data = _handle_vod_core(qs, "{BASE}")
-            if data.get("list"):
-                break
-            if attempt == 0:
-                time.sleep(1.0)
-    finally:
-        _FAST_BUILD = False
+    """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。上游失败(空列表)不写缓存。
+    fast=True：不查海报（列表先缓存，海报等用户真看这页时再补）。"""
+    data = None
+    for attempt in range(2):
+        data = _handle_vod_core(qs, "{BASE}", fast=True)
+        if data.get("list"):
+            break
+        if attempt == 0:
+            time.sleep(1.0)
     if not data or not data.get("list"):
         return                      # 抓失败不写缓存（避免把空页写进缓存 → 播放器以为没数据）
     with _VOD_CACHE_LOCK:
@@ -1033,7 +1063,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
             _spawn_refresh(qs, key)          # 过期：先回旧数据，后台刷新（stale-while-revalidate）
         _prefetch_next(qs)                   # 顺手把后两页也备好（无限下滑）
         data = copy.deepcopy(hit[1])
-        _reposter(data.get("list") or [], base_url)
+        _with_poster(data.get("list") or [], base_url)   # 缓存里的文字封面 → 现查海报补上（最多等 1s）
         return data
     data = _handle_vod_core(qs, base_url)
     with _VOD_CACHE_LOCK:
@@ -1046,7 +1076,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     return data
 
 
-def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
+def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "", fast: bool = False) -> Dict[str, Any]:
     ac = _first(qs, "ac", default="list").lower()
     page = max(1, _to_int(_first(qs, "pg", "page", default="1"), 1))
     ids = _first(qs, "ids", "id")
@@ -1055,7 +1085,7 @@ def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, 
 
     # ---- 详情（必须带 ids）----
     if ids:
-        items = _with_poster(_rewrite_play_urls(_detail_items(ids), base_url), base_url)
+        items = _with_poster(_rewrite_play_urls(_detail_items(ids), base_url), base_url, fast)
         return {
             "code": 1,
             "msg": "数据列表",
@@ -1075,7 +1105,7 @@ def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, 
         except Exception as exc:
             print("[host] 搜索失败: %s" % exc)
             result = {}
-        items = _with_poster(_as_list(result), base_url)
+        items = _with_poster(_as_list(result), base_url, fast)
         pagecount, total, limit = _paging_from(result, page, len(items))
         return _wrap_list(items, page, pagecount, total, limit)
 
@@ -1094,7 +1124,7 @@ def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, 
                 result = SPIDER.categoryContent(tid, str(page), False, {})
             except Exception:
                 pass
-        items = _with_poster(_as_list(result), base_url)
+        items = _with_poster(_as_list(result), base_url, fast)
         pagecount, total, limit = _paging_from(result, page, len(items))
         response = _wrap_list(items, page, pagecount, total, limit)
         if ac in ("list", "class"):
@@ -1112,7 +1142,7 @@ def _handle_vod_core(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, 
             result = SPIDER.homeContent(False)
         except Exception:
             result = {}
-    items = _with_poster(_as_list(result), base_url)
+    items = _with_poster(_as_list(result), base_url, fast)
     pagecount, total, limit = _paging_from(result, 1, len(items))
     response = _wrap_list(items, 1, pagecount, total, limit)
     response["class"] = public_classes()
@@ -1163,6 +1193,74 @@ def get_spider_jar() -> Optional[bytes]:
             print("[host] spider jar md5 不匹配（期望 %s 实得 %s），换下一个源: %s" % (expected_md5, actual_md5, url))
         print("[host] 所有 spider jar 源均不可用（网络连不上公开源）")
         return None
+
+
+# --------------------------------------------------------------------
+# 免扫4K 专区（移植自 EasyTV 公开配置，20 个站点；jar 由本宿主代理 /easyjar）
+# --------------------------------------------------------------------
+EASY_JAR_URL = "https://s1.tuoguanyun.cn/autoupload/f/0s7l7/20261223/KWW2/0X0/easy12.23-1.png"
+EASY_JAR_MD5 = "4180420526d70160333d3badbbaf05fe"
+_EASY_JAR: Optional[bytes] = None
+_EASY_JAR_LOCK = threading.Lock()
+
+EASY_BUNDLE_JSON = r'''{"sites": [{"key": "河豚影视", "name": "气泡鱼 | 免扫4K", "type": 3, "api": "csp_AppHT", "searchable": 1, "quickSearch": 1, "filterable": 1}, {"key": "热播影视", "name": "热映 | 免扫4K", "type": 3, "api": "csp_AppRJ", "searchable": 1, "quickSearch": 1, "filterable": 0, "ext": {"url": "http://v.rbotv.cn"}}, {"key": "一起影视", "name": "一起看 | 免扫4K", "type": 3, "api": "csp_AppYQK", "searchable": 1, "quickSearch": 1, "filterable": 0}, {"key": "天鹅", "name": "‌鸿鹄 | 免扫4K", "type": 3, "api": "csp_AppTe", "searchable": 1, "quickSearch": 1, "filterable": 0}, {"key": "咕噜", "name": "轱辘 | 免扫4K", "type": 3, "api": "csp_Gulu", "searchable": 1, "quickSearch": 1, "filterable": 1}, {"key": "极影", "name": "极致 | 免扫4K", "type": 3, "api": "https://gh-proxy.com/https://raw.githubusercontent.com/EasyXC/EasyTVbox/main/js/极影.js", "searchable": 1, "quickSearch": 1, "filterable": 1, "changeable": 1, "playable": 1, "ext": "http://cmsyun2.qijiyun.vip/api.php/app/"}, {"key": "韩圈", "name": "韩流 | 免扫4K", "type": 3, "api": "csp_Hxq", "searchable": 1, "quickSearch": 1, "filterable": 1}, {"key": "多多apk", "name": "满满 | 免扫4K", "type": 3, "api": "csp_YunDuo", "searchable": 1, "quickSearch": 1, "filterable": 1, "ext": {"host": "https://dduotv.com", "id": "WF-2c064bc5b3400788f31b848849bc3a60f835423ba2dfe69d7ea93974c216e4f2", "dev": "com.web.player", "sk": "WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d1", "x_client": "8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a", "web-sign": "ddtvf65f3a83d8d9ad6f"}}, {"key": "师兄", "name": "大徒弟 | 免扫4K", "type": 3, "api": "csp_AppV7", "ext": {"host": "http://appp.dsx.ac/ndsx.php", "version": "4.0.6", "version_number": "4006", "pk_id": "com.qdsj.zxt.hzjc", "build_time": "1790053427039", "sign_md5": "56a4bb80bd67422e9c5b48f003d445c8", "apk_length": "59954699", "platform": "", "platform_version": "TP1A.220624.014", "user_agent": "Dart/3.11 (dart:io)", "private_key": "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAO9omsi+ys7fmBH3w1d0DfvRAQlj0wLB1BI3Xsb9WSiu4lEc1Me+XubnzTxaQPCBbnuZURerRrO981n9GhsQkDcWmtW+X1mpCllOWt8bbnWwKPsHqemRFxncDWE/d0nA9yrZn6nLVy/J7DJ3cVJlIs9bNLArqEiR8KVrAf1PNSLXAgMBAAECgYBGPn3z2q8s5cP7uaOSHFYiBZ/1PlniXDa6JY7ked9YJX/35qqz9LJps6evRpf5OTDOiRyXAkUbZedqBu5K9KArSGVyxp/Vym4b0siEVeM8qq9Gbf74lHPH+L+X/NmXemydwZHR1lU9PiLJVMsh8o6aAazkB8ijZcsNMyYZUSH36QJBAPvHq511Uz45lx5BtVSZClcUnqPRFSmNnRdjATikDzFTObemnGJU3eL/7VIPWtjEj9LvGP/WyX6gyo1zKc8BRtUCQQDza9oFnSmMHPkvrll/zMxcy3FeOTW0hctBhdIMbBmjJJyhlfTmBOvxwm8I91F05ydkSZ1yLuLhAjLxbjqs2fD7AkB/KOHQvW+UTqu22ULGfiCNyFkyrSc9/EqphBQa0ijmJX1R9nCm7Ou/eLgYKK8eKW/l/WGn3IeZT4XdGJu185QdAkBthqmivQRktuSoP5qlllCdsCxiaPtxLoI2CTBpxnoCngab7g0zMiO3s/Sh5CYSo69lwHnHVrFe7M5fM2nTPHzhAkEAiJETUvYFwCVKNGTYMzUg7v3QblqYXB+IhzcU37sHZOn6a46V5eJDadavIvuEmoxJHWTybi+1ZkN7LeUUg4ylCw=="}}, {"key": "剧圈99", "name": "剧坛 | 免扫4K", "type": 3, "api": "csp_App99", "ext": {"host": "http://124.221.3.182:19987/app/bn", "versionName": "1.2.0", "name": "剧圈圈", "package": "com.qingtangxiaozhuan.xyz", "buildNumber": "2002", "buildSignature": "054FA8DDA4319C6B6A9B954CA5777541C993F00B1B0BD4394F7EDE48184C4594"}}, {"key": "半日99", "name": "半日暇 | 免扫4K", "type": 3, "api": "csp_App99", "ext": {"host": "http://103.217.190.91:19987/app/bn", "versionName": "3.5.8", "name": "半日闲", "package": "com.yf.lelian", "buildNumber": "2001", "buildSignature": "A40DA80A59D170CAA950CF15C18C454D47A39B26989D8B640ECD745BA71BF5DC"}}, {"key": "天堂", "name": "影乐园 | 免扫4K", "type": 3, "api": "csp_AppDrama", "searchable": 1, "quickSearch": 1, "filterable": 1, "ext": {"appName": "电影天堂", "publicKey": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCduNEnfxGaLuQRk5ABzXHhPV43zi00sCHjLo8BYc+Wi6xXm2b4v0i28Sq4WlNCKhseft9fz8kO/qLr6/022o1RcuOU7e4GFL3U9WnNODwRBYSYWd+K8nqpI/tAUDmZEBGRWqjrc7x6aMl3A+xpnWkLbPCLsuhbuuUE3tv09oeOpwIDAQAB", "dataKey": "D2KREWRIBVNAUJJYEDL4VFHOY2Q0PQ==", "dataIv": "OC1A06E197EF10CF3F6058CA7A803B5E", "pkg": "com.dytiantang.one", "host": "", "site": "https://dyttandroid04-1372779881.cos.ap-shanghai.myqcloud.com/app_dyttandroid.txt", "version": "3.0.0.7", "decrypt": "1"}}, {"key": "苹果", "name": "青苹 | 免扫4K", "type": 3, "api": "csp_AppDrama", "searchable": 1, "quickSearch": 1, "filterable": 1, "ext": {"appName": "小苹果", "commonKey": "ed5fdsgucxumegqa", "publicKey": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCduNEnfxGaLuQRk5ABzXHhPV43zi00sCHjLo8BYc+Wi6xXm2b4v0i28Sq4WlNCKhseft9fz8kO/qLr6/022o1RcuOU7e4GFL3U9WnNODwRBYSYWd+K8nqpI/tAUDmZEBGRWqjrc7x6aMl3A+xpnWkLbPCLsuhbuuUE3tv09oeOpwIDAQAB", "dataKey": "S0VNDTJHOFHHCNMRAW5IV2TOS2PBPQ==", "dataIv": "OC1A06E197EF10CF3F6058CA7A803B5E", "pkg": "com.juechufsh.android.xpg1", "host": "", "site": "https://xpgandroid03-1372779881.cos.ap-beijing.myqcloud.com/app_xpg_android.txt", "version": "1.0.0.3", "decrypt": "1"}}, {"key": "橘汁", "name": "橘浆 | 免扫4K", "type": 3, "api": "csp_AppJZ", "searchable": 1, "quickSearch": 1, "filterable": 1}, {"key": "华谊", "name": "华友 | 免扫4K", "type": 3, "api": "csp_AppDrama", "searchable": 1, "quickSearch": 1, "filterable": 1, "ext": {"appName": "华谊", "publicKey": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCr8SzZhjYy+rsya1K09t8d2K50pWFoBkgUqMpKOiW+3IEVKd4eTdvg9RSOjQ82kypL6R9BnsmrS1V8s4PVDwjQbUtYhTPPC9Hz16qY7rpD6m0d2vr09/UpWQ5uOy9PR0QTrsioveZ+DIe9jc3C+zBCu/kZSY/R8stwJoiitki3gwIDAQAB", "dataKey": "V04XQZNYRWN6T0JODZFIAG5CTZB3PT0=", "dataIv": "OC1A06E197EF10CF3F6058CA7A803B5E", "pkg": "com.lxf.sncgtzxyx", "host": "", "site": "https://1851089669.cdn.123clouddisk.com/1851089669/44107727", "version": "6.0.0.1", "decrypt": "0"}}, {"key": "蓝鹰", "name": "苍鹰 | 免扫4K", "type": 3, "api": "csp_AppQi", "searchable": 1, "changeable": 1, "ext": {"site": "https://xinlanyinghb.oss-cn-wuhan-lr.aliyuncs.com/lysjzx.txt", "dataKey": "URTv126FWgep6QQy", "dataIv": "URTv126FWgep6QQy", "init": "initV122", "ua": "okhttp/3.10.0"}}, {"key": "蓝鸟", "name": "青鸟 | 免扫4K", "type": 3, "api": "csp_AppQi", "searchable": 1, "changeable": 1, "ext": {"site": "https://lanyingjisu.oss-cn-wuhan-lr.aliyuncs.com/lyjszx.txt", "dataKey": "oW5UxZ5kWVr1DI69", "dataIv": "oW5UxZ5kWVr1DI69", "init": "initV122", "ua": "okhttp/3.10.0"}}, {"key": "星缘", "name": "星缘 | 免扫4K", "type": 3, "api": "csp_AppGet", "searchable": 1, "changeable": 1, "ext": {"site": "https://ys.vidz.asia/yz.txt", "dataKey": "29f93259f461f29c", "dataIv": "29f93259f461f29c"}}, {"key": "魔方", "name": "幻方 | 免扫4K", "type": 3, "api": "csp_AppGet", "searchable": 1, "changeable": 1, "ext": {"url": "https://www.douy32mf.top", "dataKey": "1234567887654321", "dataIv": "1234567887654321"}}, {"key": "Easy-EmbyJS", "name": "简易 | Emby免扫4K", "type": 3, "api": "https://gh-proxy.com/https://raw.githubusercontent.com/EasyXC/EasyTVbox/main/js/Emby-Easy.js", "searchable": 1, "changeable": 1, "quickSearch": 1, "filterable": 1}], "parses": [{"name": "聚合", "type": 3, "url": "Web"}, {"name": "自定义解析（配置中心设置）", "type": 1, "url": "http://127.0.0.1:9978/proxy?do=jxp&url="}, {"name": "虾米", "type": 0, "url": "https://jx.xmflv.com/?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "云解", "type": 0, "url": "https://yparse.ik9.cc/index.php?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "咸鱼", "type": 0, "url": "https://jx.xymp4.cc/?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "淘片", "type": 0, "url": "https://jx.yparse.com/index.php?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "冰豆", "type": 0, "url": "https://bd.jx.cn/?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "七七", "type": 0, "url": "https://jx.77flv.cc/?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "盘古", "type": 0, "url": "https://www.playm3u8.cn/jiexi.php?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "夜幕", "type": 0, "url": "https://yemu.xyz/?url=", "ext": {"header": {"user-agent": "Mozilla/5.0 (Linux; Android 13; V2049A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36"}}}, {"name": "AB", "type": 0, "url": "http://jx.abplayer.top/?url="}], "lives": [{"name": "Easy央广", "type": 0, "url": "https://gh-proxy.com/https://raw.githubusercontent.com/EasyXC/EasyTVbox/main/api/tv.png", "timeout": 10, "changeable": 1, "playerType": 2}, {"name": "央广", "type": 0, "url": "http://129.204.52.87:1800", "timeout": 10, "changeable": 1, "playerType": 2}, {"name": "央广-聚合", "type": 0, "url": "http://45.192.97.170:5211/801210", "timeout": 10, "changeable": 1, "playerType": 2}], "flags": ["youku", "优酷", "优 酷", "优酷视频", "qq", "腾讯", "腾 讯", "腾讯视频", "iqiyi", "qiyi", "奇艺", "爱奇艺", "爱 奇 艺", "m1905", "xigua", "letv", "leshi", "乐视", "乐 视", "sohu", "搜狐", "搜 狐", "搜狐视频", "tudou", "pptv", "mgtv", "芒果", "imgo", "芒果TV", "芒 果 T V", "bilibili", "哔 哩", "哔 哩 哔 哩"], "ijk": [{"group": "软解码", "options": [{"category": 4, "name": "opensles", "value": "0"}, {"category": 4, "name": "overlay-format", "value": "842225234"}, {"category": 4, "name": "framedrop", "value": "1"}, {"category": 4, "name": "soundtouch", "value": "1"}, {"category": 4, "name": "start-on-prepared", "value": "1"}, {"category": 1, "name": "http-detect-range-support", "value": "0"}, {"category": 1, "name": "fflags", "value": "fastseek"}, {"category": 2, "name": "skip_loop_filter", "value": "48"}, {"category": 4, "name": "reconnect", "value": "1"}, {"category": 4, "name": "enable-accurate-seek", "value": "0"}, {"category": 4, "name": "mediacodec", "value": "0"}, {"category": 4, "name": "mediacodec-auto-rotate", "value": "0"}, {"category": 4, "name": "mediacodec-handle-resolution-change", "value": "0"}, {"category": 4, "name": "mediacodec-hevc", "value": "0"}, {"category": 1, "name": "dns_cache_timeout", "value": "600000000"}]}, {"group": "硬解码", "options": [{"category": 4, "name": "opensles", "value": "0"}, {"category": 4, "name": "overlay-format", "value": "842225234"}, {"category": 4, "name": "framedrop", "value": "1"}, {"category": 4, "name": "soundtouch", "value": "1"}, {"category": 4, "name": "start-on-prepared", "value": "1"}, {"category": 1, "name": "http-detect-range-support", "value": "0"}, {"category": 1, "name": "fflags", "value": "fastseek"}, {"category": 2, "name": "skip_loop_filter", "value": "48"}, {"category": 4, "name": "reconnect", "value": "1"}, {"category": 4, "name": "enable-accurate-seek", "value": "0"}, {"category": 4, "name": "mediacodec", "value": "1"}, {"category": 4, "name": "mediacodec-auto-rotate", "value": "1"}, {"category": 4, "name": "mediacodec-handle-resolution-change", "value": "1"}, {"category": 4, "name": "mediacodec-hevc", "value": "1"}, {"category": 1, "name": "dns_cache_timeout", "value": "600000000"}]}], "rules": [{"name": "农民", "hosts": ["toutiaovod.com"], "regex": ["video/tos/cn"]}, {"name": "火山", "hosts": ["huoshan.com"], "regex": ["item_id="]}, {"name": "抖音", "hosts": ["douyin.com"], "regex": ["is_play_url="]}, {"name": "磁力广告", "hosts": ["magnet"], "regex": ["更多", "请访问", "example", "社 區", "x u u", "直 播", "更 新", "社 区", "有趣", "有 趣", "英皇体育", "全中文AV在线", "澳门皇冠赌场", "哥哥快来", "美女荷官", "裸聊", "新片首发", "UUE29"]}, {"name": "饭团点击", "hosts": ["dadagui", "freeok", "dadagui"], "script": ["document.querySelector(\"#playleftiframe\").contentWindow.document.querySelector(\"#start\").click();"]}, {"name": "毛驴点击", "hosts": ["www.maolvys.com"], "script": ["document.getElementsByClassName('swal-buttonswal-button--confirm')[0].click()"]}], "doh": [{"name": "Google", "url": "https://dns.google/dns-query", "ips": ["8.8.4.4", "8.8.8.8"]}, {"name": "Cloudflare", "url": "https://cloudflare-dns.com/dns-query", "ips": ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]}, {"name": "AdGuard", "url": "https://dns.adguard.com/dns-query", "ips": ["94.140.14.140", "94.140.14.141"]}, {"name": "DNSWatch", "url": "https://resolver2.dns.watch/dns-query", "ips": ["84.200.69.80", "84.200.70.40"]}, {"name": "Quad9", "url": "https://dns.quad9.net/dns-quer", "ips": ["9.9.9.9", "149.112.112.112"]}], "ads": ["static-mozai.4gtv.tv"]}'''
+
+
+def _easy_bundle() -> Dict[str, Any]:
+    try:
+        data = json.loads(EASY_BUNDLE_JSON)
+        return data if isinstance(data, dict) else {"sites": []}
+    except Exception:
+        return {"sites": []}
+
+
+def get_easy_jar() -> Optional[bytes]:
+    global _EASY_JAR
+    if _EASY_JAR is not None:
+        return _EASY_JAR
+    with _EASY_JAR_LOCK:
+        if _EASY_JAR is not None:
+            return _EASY_JAR
+        try:
+            req = urllib.request.Request(EASY_JAR_URL, headers={"User-Agent": "okhttp/3.10.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                chunk = resp.read()
+            got = hashlib.md5(chunk).hexdigest() if chunk else ""
+            if chunk and got == EASY_JAR_MD5:
+                _EASY_JAR = chunk
+                print("[host] easyjar 已就绪: %d 字节" % len(chunk))
+                return _EASY_JAR
+            print("[host] easyjar md5 不匹配: %s" % got)
+        except Exception as exc:
+            print("[host] easyjar 下载失败: %s" % exc)
+        return None
+
+
+def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
+    base = "%s://%s" % (proto, host_header)
+    bundle = _easy_bundle()
+    sites = [{
+        "key": "mediahub",
+        "name": "MediaHub资源库",
+        "type": 1,
+        "api": base + "/api.php/provide/vod/",
+        "searchable": 1,
+        "quickSearch": 1,
+        "filterable": 0,
+    }] + list(bundle.get("sites") or [])
+    return {
+        "spider": base + "/easyjar;md5;" + EASY_JAR_MD5,
+        "sites": sites,
+        "lives": bundle.get("lives") or [],
+        "parses": bundle.get("parses") or [],
+        "flags": bundle.get("flags") or [],
+        "ijk": bundle.get("ijk") or [],
+        "rules": bundle.get("rules") or [],
+        "doh": bundle.get("doh") or [],
+        "ads": bundle.get("ads") or [],
+        "wallpaper": "",
+        "warningText": "免扫4K 专区（移植自 EasyTV 配置） + MediaHub 资源库（webdav.fucku.top）",
+    }
 
 
 def build_tvbox_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
@@ -1394,6 +1492,18 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"code": 0, "msg": "no play url"}, 502)
                     return
                 self._stream_proxy(upstream, play_id)
+                return
+            if path == "/easy4k.json":
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                proto = self.headers.get("X-Forwarded-Proto") or "http"
+                self._send_json(build_easy4k_config(host, proto))
+                return
+            if path == "/easyjar":
+                jar = get_easy_jar()
+                if jar:
+                    self._send(jar, "application/java-archive")
+                else:
+                    self._send_json({"code": 0, "msg": "easyjar unavailable"}, 502)
                 return
             if path == "/tvbox.json":
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
