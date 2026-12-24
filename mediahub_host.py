@@ -659,6 +659,27 @@ def _poster_debug(title: str) -> Dict[str, Any]:
     return out
 
 
+def _load_baked_posters() -> int:
+    """启动时载入 posters.json（预置海报缓存，避免每次部署后都要重新查 3-5 分钟）。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posters.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    now = time.time()
+    n = 0
+    with _DOUBAN_LOCK:
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, str) and v.startswith("http") and k not in _DOUBAN_CACHE:
+                _DOUBAN_CACHE[k] = (now, v)
+                n += 1
+    print("[host] 预置海报缓存已载入: %d 条" % n)
+    return n
+
+
 def _douban_peek(title: str, year: str = "") -> str:
     """只读缓存（绝不联网、不排后台队）。"""
     key = str(title or "").strip()
@@ -711,7 +732,7 @@ def _get_warm_pool():
         with _POOL_LOCK:
             if _WARM_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _WARM_POOL = ThreadPoolExecutor(max_workers=4)
+                _WARM_POOL = ThreadPoolExecutor(max_workers=6)
     return _WARM_POOL
 
 
@@ -1140,7 +1161,7 @@ def _warm_one(qs: Dict[str, List[str]]) -> None:
     try:
         _t = str(_first(qs, "t", "tid", "type") or "")
         _pg = _to_int(_first(qs, "pg", "page", default="1"), 1)
-        _near = _pg <= max(2, _DEEPEST_PAGE.get(_t, 1) + 1)
+        _near = _pg <= max(1, _DEEPEST_PAGE.get(_t, 0) + 1)
         if _near:
             pairs = []
             for it in (data.get("list") or []):
@@ -1723,21 +1744,26 @@ def _warm_loop() -> None:
     while True:
         try:
             now = time.time()
-            hot = [k for k, v in list(_HOT_CLASSES.items()) if (now - v) < 1800]
-            if not hot:
-                hot = ["1", "2", "3", "4"]       # 默认预热：最新资源 / 1080p / 4K / 蓝光原盘
-            for tid in hot[:4]:
-                limit = min(24, max(8, _DEEPEST_PAGE.get(str(tid), 1) + 4))
+            try:
+                n_classes = len(get_classes())
+            except Exception:
+                n_classes = 0
+            done = 0
+            for idx in range(1, n_classes + 1):
+                tid = str(idx)
+                visited = (now - _HOT_CLASSES.get(tid, 0)) < 1800
+                limit = min(24, max(3, _DEEPEST_PAGE.get(tid, 0) + 4)) if visited else 3
                 for pg in range(1, limit + 1):
                     try:
-                        _warm_one({"ac": ["videolist"], "t": [str(tid)], "pg": [str(pg)]})
+                        _warm_one({"ac": ["videolist"], "t": [tid], "pg": [str(pg)]})
+                        done += 1
                     except Exception as exc:
                         print("[host] 预热失败 t=%s pg=%s: %s" % (tid, pg, exc))
             try:
                 _warm_one({"ac": ["list"]})
             except Exception:
                 pass
-            print("[host] 预热完成（热门分类 %s）" % ",".join(hot[:4]))
+            print("[host] 预热完成（%d 个分类 / %d 页）" % (n_classes, done))
         except Exception as exc:
             print("[host] 预热循环异常: %s" % exc)
         time.sleep(240)
@@ -1773,6 +1799,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     except Exception:
         pass
 
+    _load_baked_posters()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
 
