@@ -1484,14 +1484,32 @@ _OKEMBY_UID = "0cf258acffe14ff69c85a3181ce0dc32"
 _OKEMBY_VIEWS: Dict[str, Any] = {"ts": 0.0, "items": []}
 
 
+_OKEMBY_CACHE: Dict[str, Any] = {}
+_OKEMBY_CACHE_LOCK = threading.Lock()
+_OKEMBY_CACHE_TTL = 180.0
+
+
 def _okemby_get(path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 15) -> Any:
-    q = {k: str(v) for k, v in (params or {}).items()}
-    q.setdefault("X-Emby-Token", _OKEMBY_TOKEN)
+    """远端 免扫4K Emby 请求（1–4 秒/次）→ 3 分钟内存缓存，翻页/回看秒开。"""
+    q = {k: str(v) for k, v in (params or {}).items() if str(k).lower() != "x-emby-token"}
+    ck = path + "?" + urllib.parse.urlencode(sorted(q.items()))
+    now = time.time()
+    with _OKEMBY_CACHE_LOCK:
+        hit = _OKEMBY_CACHE.get(ck)
+        if hit and (now - hit[0]) < _OKEMBY_CACHE_TTL:
+            return copy.deepcopy(hit[1])
+    q["X-Emby-Token"] = _OKEMBY_TOKEN
     url = _OKEMBY_HOST + "/emby" + path + "?" + urllib.parse.urlencode(q)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
                                                "Referer": _OKEMBY_HOST + "/"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        data = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+    with _OKEMBY_CACHE_LOCK:
+        _OKEMBY_CACHE[ck] = (now, copy.deepcopy(data))
+        if len(_OKEMBY_CACHE) > 800:
+            for k in list(_OKEMBY_CACHE)[:300]:
+                _OKEMBY_CACHE.pop(k, None)
+    return data
 
 
 def _okemby_views() -> List[Dict[str, Any]]:
@@ -1727,9 +1745,59 @@ def _emby_pic_tag(vod: Dict[str, Any]) -> str:
     return _emby_tag(pic or str(vod.get("vod_name") or ""))
 
 
+_EMBY_WARM_POOL: Any = None
+_EMBY_WARM_LOCK = threading.Lock()
+
+
+def _emby_warm_covers(vods: List[Dict[str, Any]]) -> None:
+    """列表返回后，后台先把这一页的封面字节拉进 _IMG_CACHE —— 客户端来取时直接命中（0 秒）。"""
+    global _EMBY_WARM_POOL
+    urls: List[str] = []
+    for v in vods:
+        pic = str(v.get("vod_pic") or "")
+        if not pic:
+            continue
+        u = pic
+        if "/img?u=" in pic:
+            try:
+                u = urllib.parse.parse_qs(urllib.parse.urlparse(pic).query).get("u", [pic])[0]
+            except Exception:
+                u = pic
+        if u.startswith("http"):
+            urls.append(u)
+    if not urls:
+        return
+    try:
+        with _EMBY_WARM_LOCK:
+            if _EMBY_WARM_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _EMBY_WARM_POOL = ThreadPoolExecutor(max_workers=8)
+            pool = _EMBY_WARM_POOL
+        for u in urls[:30]:
+            pool.submit(_fetch_image, u)
+    except Exception:
+        pass
+
+
+_EMBY_PIC: Dict[str, str] = {}
+_EMBY_PIC_LOCK = threading.Lock()
+
+
+def _emby_remember_pic(vod: Dict[str, Any]) -> str:
+    vid = str(vod.get("vod_id") or "")
+    pic = str(vod.get("vod_pic") or "")
+    if vid and pic:
+        with _EMBY_PIC_LOCK:
+            _EMBY_PIC[vid] = pic
+            if len(_EMBY_PIC) > 4000:
+                for k in list(_EMBY_PIC)[:1500]:
+                    _EMBY_PIC.pop(k, None)
+    return pic
+
+
 def _emby_item(vod: Dict[str, Any], series: bool) -> Dict[str, Any]:
     name = str(vod.get("vod_name") or "")
-    pic = str(vod.get("vod_pic") or "")
+    pic = _emby_remember_pic(vod)
     return {
         "Name": name,
         "ServerId": _EMBY_SID,
@@ -1908,6 +1976,7 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
         if not isinstance(vod, dict):
             continue
         out.append(_emby_item(vod, _emby_looks_series(vod)))
+    _emby_warm_covers(chunk)   # chunk 是原始 vod 字典（含 vod_pic）
     if wd and not parent_id:
         r_items, r_total = _okemby_list("", 0, limit, wd)
         out.extend(r_items)
@@ -2104,19 +2173,70 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     return ("status", None, 204)
 
 
+_EMBY_IMG_CACHE: Dict[str, Any] = {}   # (ts, bytes, ctype)
+_EMBY_IMG_LOCK = threading.Lock()
+_EMBY_IMG_TTL = 6 * 3600
+
+
+def _embyimg_fetch(item_id: str, width: str = "300") -> Tuple[bytes, str]:
+    """从免扫4K 的 Emby 服务器拉封面，带 6 小时内存缓存（远端一次要 1.5–2 秒）。"""
+    key = "%s|%s" % (item_id, width)
+    now = time.time()
+    with _EMBY_IMG_LOCK:
+        hit = _EMBY_IMG_CACHE.get(key)
+        if hit and (now - hit[0]) < _EMBY_IMG_TTL:
+            return hit[1], hit[2]
+    url = ("%s/emby/Items/%s/Images/Primary?maxWidth=%s&api_key=%s" % (
+        _OKEMBY_HOST, urllib.parse.quote(str(item_id)), urllib.parse.quote(str(width or "300")), _OKEMBY_TOKEN))
+    data, ctype = b"", "image/jpeg"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": _OKEMBY_HOST + "/"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            ctype = r.headers.get("Content-Type") or "image/jpeg"
+            data = r.read()
+    except Exception as exc:
+        print("[host] 拉 Emby 封面失败 %s: %s" % (item_id, exc))
+    if data:
+        with _EMBY_IMG_LOCK:
+            _EMBY_IMG_CACHE[key] = (now, data, ctype)
+            if len(_EMBY_IMG_CACHE) > 1500:
+                for k in list(_EMBY_IMG_CACHE)[:500]:
+                    _EMBY_IMG_CACHE.pop(k, None)
+    return data, ctype
+
+
 def _emby_image(item_id: str, qs: Dict[str, List[str]], base: str) -> Tuple[str, Any, int]:
-    """把图片请求 302 到封面地址。"""
+    """图片：优先用列表时记下的封面（0 缓存查表），没有再去取详情。"""
     kind, vid, num = _emby_item_id_parts(item_id)
+    _pic = ""
+    with _EMBY_PIC_LOCK:
+        _pic = _EMBY_PIC.get(vid, "")
+    if _pic:
+        return _emby_image_from_pic(_pic, item_id, base)
     vod = _emby_vod_detail(vid)
+    if vod:
+        _emby_remember_pic(vod)
     if not vod:
-        maxw = _first(qs, "maxWidth", default="400")
-        return ("redirect", "%s/emby/Items/%s/Images/Primary?maxWidth=%s&api_key=%s"
-                % (_OKEMBY_HOST, urllib.parse.quote(str(item_id)), maxw, _OKEMBY_TOKEN), 302)
-    pic = str(vod.get("vod_pic") or "")
+        maxw = _first(qs, "maxWidth", "w", default="300")
+        return ("redirect", "%s/embyimg/%s?w=%s" % (base, urllib.parse.quote(str(item_id)), maxw), 302)
+    return _emby_image_from_pic(str(vod.get("vod_pic") or ""), item_id, base)
+
+
+def _emby_image_from_pic(pic: str, item_id: str, base: str) -> Tuple[str, Any, int]:
     if not pic:
         return ("status", None, 404)
     if pic.startswith("{BASE}"):
         pic = pic.replace("{BASE}", base)
+    # 直接吐图片字节（省掉客户端再跑一次 /img 的往返；_fetch_image 里有 6 小时缓存）
+    u = pic
+    if "/img?u=" in pic:
+        try:
+            u = urllib.parse.parse_qs(urllib.parse.urlparse(pic).query).get("u", [pic])[0]
+        except Exception:
+            u = pic
+    data, ctype = _fetch_image(u)
+    if data:
+        return ("bytes", (data, ctype), 200)
     return ("redirect", pic, 302)
 
 
@@ -2421,6 +2541,9 @@ class Handler(BaseHTTPRequestHandler):
                 _kind, _payload, _status = emby_dispatch(self.command, _epath, qs, _body, _base)
                 if _kind == "json":
                     self._send_json(_payload, _status)
+                elif _kind == "bytes":
+                    _b, _ct = _payload
+                    self._send(_b, _ct, max_age=86400 * 7)
                 elif _kind == "redirect":
                     self.send_response(302)
                     self.send_header("Location", str(_payload))
@@ -2485,6 +2608,15 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(data, "image/png", max_age=86400 * 7)
                 else:
                     self._send_json({"code": 0, "msg": "cover unavailable", "err": _COVER_ERR}, 500)
+                return
+            if path.startswith("/embyimg/"):
+                iid = urllib.parse.unquote(path[len("/embyimg/"):]).strip("/")
+                w = _first(qs, "w", "maxWidth", default="300")
+                data, ctype = _embyimg_fetch(iid, w)
+                if data:
+                    self._send(data, ctype, max_age=86400 * 7)
+                else:
+                    self._send_json({"code": 0, "msg": "image unavailable"}, 502)
                 return
             if path in ("/img", "/image"):
                 img_url = _first(qs, "u", "url", default="")
@@ -2590,6 +2722,11 @@ def _warm_loop() -> None:
                     try:
                         _warm_one({"ac": ["videolist"], "t": [tid], "pg": [str(pg)]})
                         done += 1
+                        if pg == 1:   # 第 1 页：顺手把封面字节也提前拉好（Emby/影视仓来取时 0 秒）
+                            with _VOD_CACHE_LOCK:
+                                _h = _VOD_CACHE.get(_vod_cache_key({"ac": ["videolist"], "t": [tid], "pg": ["1"]}))
+                            if _h:
+                                _emby_warm_covers((_h[1] or {}).get("list") or [])
                     except Exception as exc:
                         print("[host] 预热失败 t=%s pg=%s: %s" % (tid, pg, exc))
             try:
