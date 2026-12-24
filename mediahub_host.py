@@ -873,13 +873,16 @@ _IMG_LOCK = threading.Lock()
 _IMG_TTL = 6 * 3600
 
 
-def _fetch_image(url: str) -> Tuple[bytes, str]:
-    """带 Referer 拉豆瓣图片（防 418 防盗链），带 6 小时内存缓存。"""
+def _fetch_image(url: str, referer: str = "") -> Tuple[bytes, str]:
+    """带 Referer 拉图片（豆瓣 418 防盗链 / 外站图床），带 6 小时内存缓存。"""
     u = str(url or "").strip()
     if not u:
         return b"", "image/jpeg"
     host = (urllib.parse.urlparse(u).hostname or "").lower()
-    if not (host.endswith("doubanio.com") or host.endswith("douban.com") or host.endswith("tmdb.org")):
+    ok_host = (host.endswith("doubanio.com") or host.endswith("douban.com") or host.endswith("tmdb.org"))
+    if not ok_host and referer:
+        ok_host = True     # 外站封面（/img?u=...&k=feikuai）：带了 referer 白名单，允许拉任意图床
+    if not ok_host:
         return b"", "image/jpeg"
     now = time.time()
     with _IMG_LOCK:
@@ -889,7 +892,7 @@ def _fetch_image(url: str) -> Tuple[bytes, str]:
     data, ctype = b"", "image/jpeg"
     try:
         req = urllib.request.Request(u, headers={
-            "User-Agent": _DOUBAN_UA, "Referer": "https://movie.douban.com/"})
+            "User-Agent": _DOUBAN_UA, "Referer": referer or "https://movie.douban.com/"})
         with urllib.request.urlopen(req, timeout=10) as r:
             ctype = r.headers.get("Content-Type") or "image/jpeg"
             data = r.read()
@@ -1365,24 +1368,105 @@ def get_easy_jar() -> Optional[bytes]:
         return None
 
 
-# 来自 xydh.fun 导航「影视资源」的可直连 CMS 源（实测有 /api.php/provide/vod/ 接口）
-_EXTRA_CMS_SITES = [
-    {
-        "key": "feikuai", "name": "飞快TV", "type": 1,
-        "api": "https://feikuai.in/api.php/provide/vod/",
-        "searchable": 1, "quickSearch": 1, "filterable": 0,
-    },
-    {
-        "key": "mj2046", "name": "美剧2046", "type": 1,
-        "api": "https://www.mj2046.cc/api.php/provide/vod/",
-        "searchable": 0, "quickSearch": 0, "filterable": 0,
-    },
-    {
-        "key": "bahaotv", "name": "八号影视", "type": 1,
-        "api": "https://www.bahaotv.com/api.php/provide/vod/",
-        "searchable": 0, "quickSearch": 0, "filterable": 0,
-    },
-]
+# ===================== 外站 CMS 代理（补封面 / 补 list 数据 / 防盗链映射） =====================
+_EXT_CMS = {
+    "feikuai": {"base": "https://feikuai.in", "referer": "https://feikuai.in/"},
+    "mj2046": {"base": "https://www.mj2046.cc", "referer": "https://www.mj2046.cc/"},
+    "bahaotv": {"base": "https://www.bahaotv.com", "referer": "https://www.bahaotv.com/"},
+}
+_EXT_CACHE: Dict[str, Tuple[float, Any]] = {}
+_EXT_TTL = 180.0
+_EXT_LOCK = threading.Lock()
+
+
+def _ext_get_json(url: str, referer: str = "", timeout: int = 20) -> Any:
+    hdr = {"User-Agent": "okhttp/3.10.0"}
+    if referer:
+        hdr["Referer"] = referer
+    req = urllib.request.Request(url, headers=hdr)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+
+def _ext_fix_pics(items: List[Any], key: str, base_url: str) -> None:
+    """把封面统一改成走本机 /img 代理（带 Referer，能过防盗链）。"""
+    cfg = _EXT_CMS.get(key) or {}
+    origin = cfg.get("base", "")
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        pic = str(it.get("vod_pic") or "").strip()
+        if not pic:
+            continue
+        if pic.startswith("//"):
+            pic = "https:" + pic
+        elif pic.startswith("/"):
+            pic = origin + pic
+        if base_url and pic.startswith("http") and "/img?" not in pic:
+            it["vod_pic"] = "%s/img?u=%s&k=%s" % (base_url, urllib.parse.quote(pic, safe=""), key)
+
+
+def handle_ext_cms(key: str, qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
+    """转发外站 CMS 接口：ac=list 时补上带封面的列表；封面统一改写为本机 /img 代理。"""
+    cfg = _EXT_CMS.get(key) or {}
+    origin = cfg.get("base") or ""
+    referer = cfg.get("referer") or ""
+    ac = _first(qs, "ac", default="list").lower()
+    ck = "%s|%s" % (key, "|".join("%s=%s" % (k, ",".join(qs[k])) for k in sorted(qs)))
+    now = time.time()
+    with _EXT_LOCK:
+        hit = _EXT_CACHE.get(ck)
+    if hit and (now - hit[0]) < _EXT_TTL:
+        data = copy.deepcopy(hit[1])
+        _ext_fix_pics(data.get("list") or [], key, base_url)
+        return data
+
+    out: Dict[str, Any] = {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1,
+                           "limit": "20", "total": 0, "list": [], "class": []}
+    try:
+        if ac == "list":
+            d = _ext_get_json(origin + "/api.php/provide/vod/?ac=list", referer)
+            classes = d.get("class") or [] if isinstance(d, dict) else []
+            out["class"] = classes
+            # 用第一类的 videolist 补一个带封面的列表（外站的 ac=list 不返回 vod_pic）
+            if classes:
+                t0 = classes[0].get("type_id") or classes[0].get("type") or 1
+                v = _ext_get_json(
+                    origin + "/api.php/provide/vod/?ac=videolist&pg=1&t=%s" % urllib.parse.quote(str(t0)),
+                    referer)
+                if isinstance(v, dict):
+                    out["list"] = v.get("list") or []
+                    out["total"] = v.get("total", 0)
+                    out["pagecount"] = v.get("pagecount", 1)
+        else:
+            url = origin + "/api.php/provide/vod/?" + urllib.parse.urlencode(
+                {k: ",".join(v) for k, v in qs.items()}, doseq=False)
+            d = _ext_get_json(url, referer, timeout=25)
+            if isinstance(d, dict):
+                out = d
+    except Exception as exc:
+        print("[host] ext cms %s 失败: %s" % (key, exc))
+
+    with _EXT_LOCK:
+        _EXT_CACHE[ck] = (now, copy.deepcopy(out))
+        if len(_EXT_CACHE) > 200:
+            for k in list(_EXT_CACHE)[:80]:
+                _EXT_CACHE.pop(k, None)
+    data = copy.deepcopy(out)
+    _ext_fix_pics(data.get("list") or [], key, base_url)
+    return data
+
+
+def _extra_cms_sites(base: str) -> List[Dict[str, Any]]:
+    """3 个外站 CMS 源，统一走本机 /ext 代理。"""
+    return [
+        {"key": "feikuai", "name": "飞快TV", "type": 1, "api": base + "/ext/feikuai/api.php/provide/vod/",
+         "searchable": 1, "quickSearch": 1, "filterable": 0},
+        {"key": "mj2046", "name": "美剧2046", "type": 1, "api": base + "/ext/mj2046/api.php/provide/vod/",
+         "searchable": 0, "quickSearch": 0, "filterable": 0},
+        {"key": "bahaotv", "name": "八号影视", "type": 1, "api": base + "/ext/bahaotv/api.php/provide/vod/",
+         "searchable": 0, "quickSearch": 0, "filterable": 0},
+    ]
 
 
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
@@ -1396,7 +1480,7 @@ def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]
         "searchable": 1,
         "quickSearch": 1,
         "filterable": 0,
-    }] + list(bundle.get("sites") or []) + list(_EXTRA_CMS_SITES)
+    }] + list(bundle.get("sites") or []) + _extra_cms_sites(base)
     return {
         "spider": base + "/easyjar;md5;" + EASY_JAR_MD5,
         "sites": sites,
@@ -1430,7 +1514,7 @@ def build_tvbox_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
                 "quickSearch": 1,
                 "filterable": 0,
             },
-        ] + list(_EXTRA_CMS_SITES),
+        ] + _extra_cms_sites(base),
         "lives": [],
         "parses": [],
         "flags": [],
@@ -1631,6 +1715,16 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(data, ensure_ascii=False).replace("{BASE}", base).encode("utf-8")
                 self._send(body, "application/json; charset=utf-8")
                 return
+            if path.startswith("/ext/") and path.endswith("/api.php/provide/vod"):
+                parts = path.split("/")
+                key = parts[2] if len(parts) > 2 else ""
+                if key in _EXT_CMS:
+                    host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                    proto = self.headers.get("X-Forwarded-Proto") or "http"
+                    base = "%s://%s" % (proto, host)
+                    data = handle_ext_cms(key, qs, base)
+                    self._send_json(data)
+                    return
             if path == "/play":
                 play_id = _first(qs, "e", "id", default="")
                 flag = _first(qs, "f", "flag", default="")
@@ -1675,7 +1769,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/img", "/image"):
                 img_url = _first(qs, "u", "url", default="")
-                data, ctype = _fetch_image(img_url)
+                k = _first(qs, "k", default="")
+                ref = (_EXT_CMS.get(k) or {}).get("referer", "") if k else ""
+                data, ctype = _fetch_image(img_url, referer=ref)
                 if data:
                     self._send(data, ctype, max_age=86400 * 7)
                 else:
