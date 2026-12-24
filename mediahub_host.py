@@ -945,6 +945,7 @@ _VOD_CACHE_LOCK = threading.Lock()
 
 
 _HOT_CLASSES: Dict[str, float] = {}   # 最近被访问过的分类 tid -> 时间
+_DEEPEST_PAGE: Dict[str, int] = {}      # 用户滑到过的最深页码
 _REFRESHING: Dict[str, float] = {}
 
 
@@ -996,13 +997,21 @@ def _vod_cache_key(qs: Dict[str, List[str]]) -> str:
 
 
 def _warm_one(qs: Dict[str, List[str]]) -> None:
-    """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。"""
+    """后台预热：强制重建并写缓存（不走缓存读，保证数据新鲜）。上游失败(空列表)不写缓存。"""
     global _FAST_BUILD
     _FAST_BUILD = True
     try:
-        data = _handle_vod_core(qs, "{BASE}")
+        data = None
+        for attempt in range(2):
+            data = _handle_vod_core(qs, "{BASE}")
+            if data.get("list"):
+                break
+            if attempt == 0:
+                time.sleep(1.0)
     finally:
         _FAST_BUILD = False
+    if not data or not data.get("list"):
+        return                      # 抓失败不写缓存（避免把空页写进缓存 → 播放器以为没数据）
     with _VOD_CACHE_LOCK:
         _VOD_CACHE[_vod_cache_key(qs)] = (time.time(), copy.deepcopy(data))
 
@@ -1014,6 +1023,9 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     _hot_tid = _first(qs, "t", "tid", "type")
     if _hot_tid:
         _HOT_CLASSES[str(_hot_tid)] = now
+        _pg_now = _to_int(_first(qs, "pg", "page", default="1"), 1)
+        if _pg_now > _DEEPEST_PAGE.get(str(_hot_tid), 0):
+            _DEEPEST_PAGE[str(_hot_tid)] = _pg_now
     with _VOD_CACHE_LOCK:
         hit = _VOD_CACHE.get(key)
     if hit:
@@ -1496,7 +1508,8 @@ def _warm_loop() -> None:
             if not hot:
                 hot = ["1", "22", "23"]          # 没人访问时默认预热：最新资源 / 1080p / 4K
             for tid in hot[:4]:
-                for pg in range(1, 9):
+                limit = min(24, max(8, _DEEPEST_PAGE.get(str(tid), 1) + 4))
+                for pg in range(1, limit + 1):
                     try:
                         _warm_one({"ac": ["videolist"], "t": [str(tid)], "pg": [str(pg)]})
                     except Exception as exc:
@@ -1537,6 +1550,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         if cfg is not None and hasattr(cfg, "set"):
             cfg.set("retry", "timeout", value=10)
             cfg.set("retry", "max_retries", value=2)
+            cfg.set("pagination", "page_size", value=100)   # 每页 100 条：翻页请求少 4 倍，少踩超时
     except Exception:
         pass
 
