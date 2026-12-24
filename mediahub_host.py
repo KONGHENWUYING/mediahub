@@ -693,7 +693,7 @@ def _get_tmdb_pool():
         with _POOL_LOCK:
             if _TMDB_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _TMDB_POOL = ThreadPoolExecutor(max_workers=10)
+                _TMDB_POOL = ThreadPoolExecutor(max_workers=20)
     return _TMDB_POOL
 
 
@@ -801,7 +801,7 @@ def _douban_worker() -> None:
         item = _DOUBAN_Q.get()
         try:
             t, y = item
-            _douban_lookup(t, y, budget=4.0)
+            _douban_lookup(t, y, budget=2.5)
         except Exception:
             pass
         finally:
@@ -809,7 +809,7 @@ def _douban_worker() -> None:
                 _DOUBAN_Q.task_done()
             except Exception:
                 pass
-        time.sleep(0.2)   # 给豆瓣留点喘息，避免被限流
+        time.sleep(0.05)
 
 
 def _douban_warm(pairs: List[Tuple[str, str]]) -> None:
@@ -818,7 +818,7 @@ def _douban_warm(pairs: List[Tuple[str, str]]) -> None:
     if not _DOUBAN_WORKER_STARTED:
         with _DOUBAN_LOCK:
             if not _DOUBAN_WORKER_STARTED:
-                for _i in range(2):
+                for _i in range(4):
                     th = threading.Thread(target=_douban_worker, daemon=True)
                     th.start()
                 _DOUBAN_WORKER_STARTED = True
@@ -1131,16 +1131,20 @@ def _warm_one(qs: Dict[str, List[str]]) -> None:
         return                      # 抓失败不写缓存（避免把空页写进缓存 → 播放器以为没数据）
     with _VOD_CACHE_LOCK:
         _VOD_CACHE[_vod_cache_key(qs)] = (time.time(), copy.deepcopy(data))
-    # 列表缓存好之后，后台把这一页的海报也查掉（用户翻到这页时海报已在缓存里）
+    # 列表缓存好之后，后台把这一页的海报也查掉（只对「用户走到附近」的页做，别把预热池灌满）
     try:
-        pairs = []
-        for it in (data.get("list") or []):
-            if isinstance(it, dict):
-                title, year = _poster_lookup_key(it)
-                if title:
-                    pairs.append((title, year))
-        if pairs:
-            _warm_posters_async(pairs)
+        _t = str(_first(qs, "t", "tid", "type") or "")
+        _pg = _to_int(_first(qs, "pg", "page", default="1"), 1)
+        _near = _pg <= max(2, _DEEPEST_PAGE.get(_t, 1) + 1)
+        if _near:
+            pairs = []
+            for it in (data.get("list") or []):
+                if isinstance(it, dict):
+                    title, year = _poster_lookup_key(it)
+                    if title:
+                        pairs.append((title, year))
+            if pairs:
+                _warm_posters_async(pairs)
     except Exception:
         pass
 
