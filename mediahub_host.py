@@ -306,8 +306,8 @@ def _douban_candidates(title: str) -> List[str]:
             return
         out.append(t)
 
-    # 中文之间夹的点去掉（凡.人.修.仙.传 → 凡人修仙传）
-    raw = re.sub(r"(?<=[\u4e00-\u9fff])[.．\s]*(?=[\u4e00-\u9fff])", "", raw)
+    # 中文之间夹的点去掉（凡.人.修.仙.传 → 凡人修仙传）；空格要保留（“海角七号 蓝光原盘”）
+    raw = re.sub(r"(?<=[\u4e00-\u9fff])[.．]+(?=[\u4e00-\u9fff])", "", raw)
     # 反复剥开头：序号（110. / Top084. / 序号010.）+ 字幕组标签（[LoliHouse] / 【AYWDXNH】）+ 单字母前缀（F- / X.）
     text0 = raw
     for _ in range(4):
@@ -342,6 +342,11 @@ def _douban_candidates(title: str) -> List[str]:
         add(flat)
         add(re.split(r"(?:19|20)\d{2}", flat)[0])
         add(re.sub(r"(DVD|HDTV|BluRay|REMUX|4K|1080P|720P).*$", "", flat, flags=re.I))
+    # 去掉结尾的 「蓝光原盘/REMUX/HDR」之类尾巴（海角七号 蓝光原盘REMUX → 海角七号）
+    for cand in list(out):
+        bare = re.sub(r"\s*(?:蓝光原盘|蓝光|原盘|REMUX|Remux|BluRay|Blu-ray|BD|HDTV|WEB-DL|1080[Pp]|720[Pp]|4K).*$", "", cand).strip()
+        if bare and bare != cand:
+            add(bare)
     # 点号分隔的英文名（He.He.Xun.Yuan.S01）→ 空格版 + 去季标记版
     for cand in list(out):
         if "." in cand:
@@ -1720,7 +1725,7 @@ def _warm_loop() -> None:
             now = time.time()
             hot = [k for k, v in list(_HOT_CLASSES.items()) if (now - v) < 1800]
             if not hot:
-                hot = ["1", "2", "3"]            # 没人访问时默认预热：最新资源 / 1080p / 4K
+                hot = ["1", "2", "3", "4"]       # 默认预热：最新资源 / 1080p / 4K / 蓝光原盘
             for tid in hot[:4]:
                 limit = min(24, max(8, _DEEPEST_PAGE.get(str(tid), 1) + 4))
                 for pg in range(1, limit + 1):
