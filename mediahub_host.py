@@ -312,7 +312,7 @@ def _douban_candidates(title: str) -> List[str]:
     text0 = raw
     for _ in range(4):
         before = text0
-        text0 = re.sub(r"^(?:[A-Za-z\u4e00-\u9fff]{1,6})?\s*\d{1,4}\s*[.、\-_)]\s*", "", text0)
+        text0 = re.sub(r"^(?:(?:序号|第|共)\s*)?[A-Za-z]{0,5}\s*\d{1,4}\s*[.、\-_)]\s*", "", text0)
         text0 = re.sub(r"^(?:[\[【(（][^\]】）)]*[\]】）)]\s*)+", "", text0)
         text0 = re.sub(r"^[A-Za-z]{1,2}\s*[-—._]\s*(?=[\u4e00-\u9fff])", "", text0)
         if text0 == before:
@@ -351,7 +351,7 @@ def _douban_candidates(title: str) -> List[str]:
             add(re.sub(r"\s+S\d{1,2}(\s|$)", " ", spaced).strip())
     # 去掉结尾数字/季数（飞驰人生1-3 → 飞驰人生；某剧 第一季 → 某剧）
     for cand in list(out):
-        bare = re.sub(r"\s*\d+\s*(?:[-–~～至]\s*\d+)?\s*$", "", cand).strip()
+        bare = re.sub(r"\s*\d+\s*(?:[-–~～至]\s*\d+)?\s*季?\s*$", "", cand).strip()
         bare = re.sub(r"\s*第[一二三四五六七八九十\d]+季\s*$", "", bare).strip()
         if bare and bare != cand:
             add(bare)
@@ -526,6 +526,45 @@ def _tmdb_lookup_any(candidates: List[str], year: str = "") -> str:
     return ""
 
 
+def _tmdb_by_id(tid: str) -> str:
+    """片名里带 {tmdbid-220102} → 直接查 TMDB 详情拿海报（tv 优先，再 movie）。"""
+    if not _TMDB_TOKEN or not tid:
+        return ""
+    for kind in ("tv", "movie"):
+        try:
+            url = ("https://api.tmdb.org/3/%s/%s?api_key=%s&language=zh-CN"
+                   % (kind, tid, _TMDB_TOKEN))
+            req = urllib.request.Request(url, headers={"User-Agent": _DOUBAN_UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            path = str(d.get("poster_path") or "")
+            if path.startswith("/"):
+                return "https://image.tmdb.org/t/p/w342" + path
+        except Exception:
+            continue
+    return ""
+
+
+def _tmdb_by_imdb(imdb_id: str) -> str:
+    """片名里的 tt0109424 → TMDB /find 按 IMDb 号找海报。"""
+    if not _TMDB_TOKEN or not imdb_id:
+        return ""
+    try:
+        url = ("https://api.tmdb.org/3/find/%s?api_key=%s&external_source=imdb_id&language=zh-CN"
+               % (imdb_id, _TMDB_TOKEN))
+        req = urllib.request.Request(url, headers={"User-Agent": _DOUBAN_UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            d = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        for field in ("tv_results", "movie_results"):
+            for it in (d.get(field) or []):
+                path = str((it or {}).get("poster_path") or "")
+                if path.startswith("/"):
+                    return "https://image.tmdb.org/t/p/w342" + path
+    except Exception:
+        pass
+    return ""
+
+
 def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
     """查海报：TMDB(有 token) → 豆瓣(多候选 suggest → rexxar) → 空。整条限时 budget 秒。"""
     key = str(title or "").strip()
@@ -543,6 +582,19 @@ def _douban_lookup(title: str, year: str = "", budget: float = 4.0) -> str:
                 return ""
 
     img_url = ""
+    # 片名里带 TMDB id（{tmdbid-220102} / {tmdb-425274} / tmdbid=...）或 IMDb id（tt0109424）→ 直接查，最准
+    m_tmdb = re.search(r"tmdb[^0-9]{0,4}(\d{2,8})", key, re.I)
+    if m_tmdb:
+        img_url = _tmdb_by_id(m_tmdb.group(1))
+    if not img_url:
+        m_imdb = re.search(r"\b(tt\d{6,9})\b", key, re.I)
+        if m_imdb:
+            img_url = _tmdb_by_imdb(m_imdb.group(1))
+    if img_url:
+        with _DOUBAN_LOCK:
+            _DOUBAN_CACHE[cache_key] = (now, img_url)
+        return img_url
+
     candidates = _douban_candidates(key)
     deadline = time.monotonic() + max(1.0, float(budget or 4.0))
     cut_off = False
