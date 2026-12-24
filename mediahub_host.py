@@ -2212,17 +2212,18 @@ def _emby_image(item_id: str, qs: Dict[str, List[str]], base: str) -> Tuple[str,
     with _EMBY_PIC_LOCK:
         _pic = _EMBY_PIC.get(vid, "")
     if _pic:
-        return _emby_image_from_pic(_pic, item_id, base)
+        return _emby_image_from_pic(_pic, item_id, base, qs)
     vod = _emby_vod_detail(vid)
     if vod:
         _emby_remember_pic(vod)
     if not vod:
         maxw = _first(qs, "maxWidth", "w", default="300")
         return ("redirect", "%s/embyimg/%s?w=%s" % (base, urllib.parse.quote(str(item_id)), maxw), 302)
-    return _emby_image_from_pic(str(vod.get("vod_pic") or ""), item_id, base)
+    return _emby_image_from_pic(str(vod.get("vod_pic") or ""), item_id, base, qs)
 
 
-def _emby_image_from_pic(pic: str, item_id: str, base: str) -> Tuple[str, Any, int]:
+def _emby_image_from_pic(pic: str, item_id: str, base: str,
+                         qs: Optional[Dict[str, List[str]]] = None) -> Tuple[str, Any, int]:
     if not pic:
         return ("status", None, 404)
     if pic.startswith("{BASE}"):
@@ -2234,6 +2235,13 @@ def _emby_image_from_pic(pic: str, item_id: str, base: str) -> Tuple[str, Any, i
             u = urllib.parse.parse_qs(urllib.parse.urlparse(pic).query).get("u", [pic])[0]
         except Exception:
             u = pic
+    if qs and "image.tmdb.org/t/p/w342/" in u:
+        try:
+            mw = int(_first(qs, "maxWidth", "w", default="300") or 300)
+        except Exception:
+            mw = 300
+        if mw <= 240:
+            u = u.replace("/t/p/w342/", "/t/p/w185/")   # 小尺寸：字节少 60%（185px 够列表用）
     data, ctype = _fetch_image(u)
     if data:
         return ("bytes", (data, ctype), 200)
@@ -2634,6 +2642,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"code": 0, "msg": "spider jar unavailable"}, 502)
                 return
             if path == "/health":
+                _img_n = len(_IMG_CACHE)
                 hits = sum(1 for v in list(_DOUBAN_CACHE.values()) if v[1])
                 self._send_json({
                     "ok": True, "spider": type(SPIDER).__name__,
@@ -2641,6 +2650,7 @@ class Handler(BaseHTTPRequestHandler):
                     "tmdb_token": bool(_TMDB_TOKEN), "tmdb_err": _TMDB_ERR,
                     "poster_cache": len(_DOUBAN_CACHE), "poster_hits": hits,
                     "douban_throttled": _DOUBAN_THROTTLED,
+                    "img_cache": _img_n,
                 })
                 return
             if path == "/poster_debug":
