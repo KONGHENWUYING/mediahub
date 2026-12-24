@@ -1473,6 +1473,669 @@ def _handle_yue_core(wd: str, ids: str) -> Dict[str, Any]:
             "list": [], "class": []}
 
 
+# -*- coding: utf-8 -*-
+"""Emby / Jellyfin 兼容层：让 爆米花 / SenPlayer / CapyPlayer 等 Emby 客户端能连 MediaHub"""
+
+# ===================== Emby / Jellyfin 兼容层 =====================
+# ---- 免扫4K · 简易 Emby 远程服务器（来自 EasyTV 的 Emby-Easy.js：host/token/uid 写在里面）----
+_OKEMBY_HOST = "https://link01.okemby.org:8443"
+_OKEMBY_TOKEN = "305755a70cda4c1abc6b10fae4b0810c"
+_OKEMBY_UID = "0cf258acffe14ff69c85a3181ce0dc32"
+_OKEMBY_VIEWS: Dict[str, Any] = {"ts": 0.0, "items": []}
+
+
+def _okemby_get(path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 15) -> Any:
+    q = {k: str(v) for k, v in (params or {}).items()}
+    q.setdefault("X-Emby-Token", _OKEMBY_TOKEN)
+    url = _OKEMBY_HOST + "/emby" + path + "?" + urllib.parse.urlencode(q)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                               "Referer": _OKEMBY_HOST + "/"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+
+def _okemby_views() -> List[Dict[str, Any]]:
+    now = time.time()
+    if _OKEMBY_VIEWS.get("items") and (now - float(_OKEMBY_VIEWS.get("ts") or 0)) < 600:
+        return list(_OKEMBY_VIEWS["items"])
+    out: List[Dict[str, Any]] = []
+    try:
+        d = _okemby_get("/Users/%s/Views" % _OKEMBY_UID)
+        for v in (d.get("Items") or []):
+            if not isinstance(v, dict):
+                continue
+            out.append({
+                "Name": "免扫4K·" + str(v.get("Name") or ""),
+                "Id": str(v.get("Id")),
+                "ServerId": _EMBY_SID,
+                "Type": "CollectionFolder",
+                "CollectionType": v.get("CollectionType") or "movies",
+                "IsFolder": True,
+                "MediaType": "Unknown",
+            })
+    except Exception as exc:
+        print("[host] 免扫4K Emby Views 失败: %s" % exc)
+    if out:
+        _OKEMBY_VIEWS["ts"] = now
+        _OKEMBY_VIEWS["items"] = out
+    return out
+
+
+def _okemby_map_item(it: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "Name": str(it.get("Name") or ""),
+        "ServerId": _EMBY_SID,
+        "Id": str(it.get("Id") or ""),
+        "Type": it.get("Type") or "Movie",
+        "MediaType": "Video",
+        "IsFolder": bool(it.get("IsFolder")),
+        "ImageTags": it.get("ImageTags") or {},
+        "BackdropImageTags": [],
+        "ProductionYear": it.get("ProductionYear") or 0,
+        "Overview": str(it.get("Overview") or ""),
+        "CommunityRating": it.get("CommunityRating") or 0.0,
+        "IndexNumber": it.get("IndexNumber"),
+        "ParentIndexNumber": it.get("ParentIndexNumber"),
+        "SeriesId": it.get("SeriesId"),
+        "SeriesName": it.get("SeriesName"),
+        "SeasonId": it.get("SeasonId"),
+    }
+
+
+def _okemby_list(parent: str, start: int, limit: int, wd: str,
+                 extra: Optional[Dict[str, str]] = None) -> Tuple[List[Any], int]:
+    params: Dict[str, Any] = {"ParentId": parent, "StartIndex": start, "Limit": limit,
+                              "Recursive": "true", "Fields": "Overview",
+                              "ImageTypeLimit": "1", "EnableImageTypes": "Primary",
+                              "SortBy": "SortName", "SortOrder": "Ascending"}
+    if wd:
+        params["SearchTerm"] = wd
+    if extra:
+        for k, v in extra.items():
+            if v:
+                params[k] = v
+    try:
+        d = _okemby_get("/Users/%s/Items" % _OKEMBY_UID, params)
+    except Exception as exc:
+        print("[host] 免扫4K Emby list 失败: %s" % exc)
+        return [], 0
+    items = [_okemby_map_item(x) for x in (d.get("Items") or []) if isinstance(x, dict)]
+    return items, int(d.get("TotalRecordCount") or len(items))
+
+
+def _okemby_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
+    try:
+        d = _okemby_get("/Users/%s/Items/%s" % (_OKEMBY_UID, urllib.parse.quote(str(item_id))))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not d.get("Name"):
+        return None
+    out = _okemby_map_item(d)
+    for k in ("RunTimeTicks", "Path", "Container", "IndexNumber", "ParentIndexNumber",
+              "SeriesId", "SeasonId", "SeriesName", "SeasonName", "EpisodeCount",
+              "Seasons", "Genres"):
+        if k in d and k not in out:
+            out[k] = d[k]
+    ms_out: List[Any] = []
+    for m in (d.get("MediaSources") or []):
+        if not isinstance(m, dict):
+            continue
+        mm = dict(m)
+        mm["SupportsDirectPlay"] = True
+        mm["SupportsDirectStream"] = True
+        mm["SupportsTranscoding"] = False
+        mmid = str(mm.get("Id") or "")
+        mm["DirectStreamUrl"] = ("%s/Videos/%s/stream?static=true&MediaSourceId=%s&api_key=%s"
+                                 % (base, urllib.parse.quote(str(item_id)),
+                                    urllib.parse.quote(mmid), _EMBY_TOKEN))
+        ms_out.append(mm)
+    if ms_out:
+        out["MediaSources"] = ms_out
+    return out
+
+
+_EMBY_SID = "mediahub-emby-0001"
+_EMBY_UID = "mediahub-user"
+_EMBY_TOKEN = "mediahub-token"
+_EMBY_NAME = "MediaHub 资源库"
+_EMBY_VERSION = "4.7.0.0"
+
+
+def _emby_user() -> Dict[str, Any]:
+    return {
+        "Id": _EMBY_UID,
+        "Name": "mediahub",
+        "ServerId": _EMBY_SID,
+        "HasPassword": False,
+        "HasConfiguredPassword": False,
+        "HasConfiguredEasyPassword": False,
+        "EnableAutoLogin": True,
+        "LastLoginDate": "2024-01-01T00:00:00.0000000Z",
+        "LastActivityDate": "2024-01-01T00:00:00.0000000Z",
+        "Configuration": {"PlayableMediaTypes": ["Video"], "SupportedCommands": [],
+                          "EnableThemeSongs": False, "EnableThemeVideos": False},
+        "Policy": {"IsAdministrator": True, "IsDisabled": False, "EnableUserPreferenceAccess": True,
+                   "EnableRemoteAccess": True, "EnableAllDevices": True, "EnableAllFolders": True,
+                   "EnableContentDownloading": True, "IsHidden": False, "BlockedTags": [],
+                   "AllowedTags": []},
+    }
+
+
+def _emby_views() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    try:
+        classes = get_classes()
+    except Exception:
+        classes = []
+    for c in classes:
+        tid = str(c.get("type_id"))
+        out.append({
+            "Name": str(c.get("type_name") or tid),
+            "Id": "lib:" + tid,
+            "ServerId": _EMBY_SID,
+            "Type": "CollectionFolder",
+            "CollectionType": "movies",
+            "IsFolder": True,
+            "MediaType": "Unknown",
+            "CanDelete": False,
+            "CanDownload": False,
+        })
+    try:
+        out.extend(_okemby_views())
+    except Exception as exc:
+        print("[host] 免扫4K Emby views 异常: %s" % exc)
+    return out
+
+
+def _emby_tag(s: str) -> str:
+    return hashlib.md5(s.encode("utf-8", "ignore")).hexdigest()
+
+
+def _emby_year(vod: Dict[str, Any]) -> int:
+    try:
+        y = int(str(vod.get("vod_year") or "")[:4])
+        if y > 1900:
+            return y
+    except Exception:
+        pass
+    m = re.search(r"(?:19|20)\d{2}", str(vod.get("vod_name") or ""))
+    return int(m.group(0)) if m else 0
+
+
+def _emby_vod_detail(vod_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        data = handle_vod({"ac": ["detail"], "ids": [vod_id]}, "{BASE}")
+    except Exception:
+        return None
+    lst = data.get("list") or []
+    if not lst or not isinstance(lst[0], dict):
+        return None
+    return lst[0]
+
+
+def _emby_episodes_from_vod(vod: Dict[str, Any]) -> List[Dict[str, Any]]:
+    play = str(vod.get("vod_play_url") or "")
+    froms = str(vod.get("vod_play_from") or "MediaHub").split("$$$")
+    eps: List[Dict[str, Any]] = []
+    for si, line in enumerate(play.split("$$$")):
+        sname = froms[si] if si < len(froms) and froms[si] else ("第%d季" % (si + 1))
+        ei = 0
+        for part in [x for x in line.split("#") if x.strip()]:
+            name, _, url = part.partition("$")
+            if not url:
+                continue
+            ei += 1
+            eps.append({"name": name or ("第%d集" % ei), "url": url.replace("{BASE}", ""),
+                        "season": si + 1, "season_name": sname, "index": ei})
+    return eps
+
+
+def _emby_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str) -> Dict[str, Any]:
+    url = str(ep.get("url") or "")
+    path = urllib.parse.urlparse(url).path
+    container = (os.path.splitext(path)[1].lstrip(".") or "mkv").lower()
+    msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
+    return {
+        "Id": msid,
+        "Name": str(ep.get("name") or ("%d" % (number + 1))),
+        "Path": url,
+        "Protocol": "Http",
+        "Container": container,
+        "Size": 0,
+        "Bitrate": 0,
+        "RunTimeTicks": 0,
+        "SupportsDirectStream": True,
+        "SupportsDirectPlay": True,
+        "SupportsTranscoding": False,
+        "IsInfiniteStream": False,
+        "IsRemote": True,
+        "DirectStreamUrl": "%s/Videos/%s/stream?static=true&MediaSourceId=%s&api_key=%s"
+                           % (base, urllib.parse.quote(item_id), msid, _EMBY_TOKEN),
+        "MediaStreams": [
+            {"Index": 0, "Type": "Video", "Codec": "h264", "IsInterlaced": False, "IsDefault": True,
+             "IsExternal": False},
+            {"Index": 1, "Type": "Audio", "Codec": "aac", "IsDefault": True, "IsExternal": False},
+        ],
+        "MediaAttachments": [],
+        "Formats": [],
+        "RequiredHttpHeaders": {},
+    }
+
+
+def _emby_pic_tag(vod: Dict[str, Any]) -> str:
+    pic = str(vod.get("vod_pic") or "")
+    return _emby_tag(pic or str(vod.get("vod_name") or ""))
+
+
+def _emby_item(vod: Dict[str, Any], series: bool) -> Dict[str, Any]:
+    name = str(vod.get("vod_name") or "")
+    pic = str(vod.get("vod_pic") or "")
+    return {
+        "Name": name,
+        "ServerId": _EMBY_SID,
+        "Id": str(vod.get("vod_id") or ""),
+        "Type": "Series" if series else "Movie",
+        "MediaType": "Video",
+        "IsFolder": bool(series),
+        "ImageTags": ({"Primary": _emby_pic_tag(vod)} if pic else {}),
+        "BackdropImageTags": [],
+        "Overview": str(vod.get("vod_remarks") or ""),
+        "ProductionYear": _emby_year(vod),
+        "CommunityRating": 0.0,
+    }
+
+
+def _emby_looks_series(vod: Dict[str, Any]) -> bool:
+    s = "%s %s" % (str(vod.get("vod_name") or ""), str(vod.get("vod_remarks") or ""))
+    return bool(re.search(r"(第.{1,4}季|全\s*\d+\s*集|更新至|第\d+集|集全)", s))
+
+
+def _emby_episodes(vod_id: str) -> List[Dict[str, Any]]:
+    vod = _emby_vod_detail(vod_id)
+    if not vod:
+        return []
+    return _emby_episodes_from_vod(vod)
+
+
+def _emby_item_id_parts(item_id: str) -> Tuple[str, str, int]:
+    item_id = str(item_id or "")
+    if item_id.startswith("ep:"):
+        p = item_id.split(":")
+        if len(p) >= 3:
+            try:
+                return "ep", p[1], int(p[2])
+            except Exception:
+                return "ep", p[1], 0
+    if item_id.startswith("se:"):
+        p = item_id.split(":")
+        if len(p) >= 3:
+            try:
+                return "se", p[1], int(p[2])
+            except Exception:
+                return "se", p[1], 1
+    return "vod", item_id, 0
+
+
+def _emby_episode_item(ep: Dict[str, Any], vod: Dict[str, Any], idx: int) -> Dict[str, Any]:
+    vid = str(vod.get("vod_id") or "")
+    name = str(vod.get("vod_name") or "")
+    pic = str(vod.get("vod_pic") or "")
+    return {
+        "Name": str(ep.get("name") or ""),
+        "ServerId": _EMBY_SID,
+        "Id": "ep:%s:%d" % (vid, idx),
+        "Type": "Episode",
+        "MediaType": "Video",
+        "IndexNumber": int(ep.get("index") or 1),
+        "ParentIndexNumber": int(ep.get("season") or 1),
+        "SeriesId": vid,
+        "SeriesName": name,
+        "SeasonId": "se:%s:%d" % (vid, int(ep.get("season") or 1)),
+        "SeasonName": str(ep.get("season_name") or ""),
+        "IsFolder": False,
+        "ImageTags": ({"Primary": _emby_pic_tag(vod)} if pic else {}),
+        "BackdropImageTags": [],
+    }
+
+
+def _emby_season_item(season: int, sname: str, vod: Dict[str, Any], count: int) -> Dict[str, Any]:
+    vid = str(vod.get("vod_id") or "")
+    return {
+        "Name": sname or ("第%d季" % season),
+        "ServerId": _EMBY_SID,
+        "Id": "se:%s:%d" % (vid, season),
+        "Type": "Season",
+        "MediaType": "Video",
+        "IndexNumber": season,
+        "SeriesId": vid,
+        "SeriesName": str(vod.get("vod_name") or ""),
+        "IsFolder": True,
+        "ChildCount": count,
+        "ImageTags": {},
+        "BackdropImageTags": [],
+    }
+
+
+def _emby_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
+    kind, vid, num = _emby_item_id_parts(item_id)
+    vod = _emby_vod_detail(vid)
+    if not vod:
+        return _okemby_detail(item_id, base)
+    eps = _emby_episodes_from_vod(vod)
+    if kind == "ep":
+        if num < 0 or num >= len(eps):
+            return None
+        ep = _emby_episode_item(eps[num], vod, num)
+        ep["MediaSources"] = [_emby_media_source(eps[num], num, item_id, base)]
+        ep["Path"] = str(eps[num].get("url") or "")
+        ep["Overview"] = str(vod.get("vod_remarks") or "")
+        return ep
+    series = len(eps) > 1
+    item = _emby_item(vod, series)
+    item["Overview"] = str(vod.get("vod_remarks") or "")
+    if series:
+        seasons: Dict[int, Tuple[str, int]] = {}
+        for i, e in enumerate(eps):
+            s = int(e.get("season") or 1)
+            cnt = seasons.get(s, (e.get("season_name") or "", 0))[1] + 1
+            seasons[s] = (e.get("season_name") or "", cnt)
+        item["Seasons"] = [{"Id": "se:%s:%d" % (vid, s)} for s in sorted(seasons)]
+        item["EpisodeCount"] = len(eps)
+        item["RecursiveItemCount"] = len(eps)
+    else:
+        item["MediaSources"] = [_emby_media_source(eps[0], 0, vid, base)] if eps else []
+        item["Path"] = str(eps[0].get("url") or "") if eps else ""
+    return item
+
+
+def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
+    kind, vid, num = _emby_item_id_parts(item_id)
+    vod = _emby_vod_detail(vid)
+    if not vod:
+        d = _okemby_detail(item_id, base)
+        ms = (d or {}).get("MediaSources") or []
+        return {"MediaSources": ms, "PlaySessionId": "ps-ok",
+                "ErrorCode": "Success" if ms else "NoMediaError"}
+    eps = _emby_episodes_from_vod(vod)
+    if kind == "ep":
+        if 0 <= num < len(eps):
+            return {"MediaSources": [_emby_media_source(eps[num], num, item_id, base)],
+                    "PlaySessionId": "ps-%s" % hashlib.md5(item_id.encode()).hexdigest()[:12],
+                    "ErrorCode": "Success"}
+        return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
+    if len(eps) > 1:
+        return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
+    srcs = [_emby_media_source(e, i, vid, base) for i, e in enumerate(eps)]
+    return {"MediaSources": srcs,
+            "PlaySessionId": "ps-%s" % hashlib.md5(vid.encode()).hexdigest()[:12],
+            "ErrorCode": "Success" if srcs else "NoMediaError"}
+
+
+def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
+                     extra: Optional[Dict[str, str]] = None) -> Tuple[List[Any], int]:
+    """返回 (items, total)"""
+    if parent_id.startswith("se:"):
+        kind, vid, season = _emby_item_id_parts(parent_id)
+        vod = _emby_vod_detail(vid)
+        if not vod:
+            return [], 0
+        eps = _emby_episodes_from_vod(vod)
+        all_ep = [(i, e) for i, e in enumerate(eps) if int(e.get("season") or 1) == season]
+        total = len(all_ep)
+        out = [_emby_episode_item(e, vod, i) for i, e in all_ep[start:start + limit]]
+        return out, total
+
+    if parent_id.startswith("lib:"):
+        tid = parent_id[4:]
+        qs = {"ac": ["videolist"], "t": [tid], "pg": [str(start // 100 + 1)]}
+    elif parent_id:
+        # 免扫4K（远程 Emby）的库 / 季
+        return _okemby_list(parent_id, start, limit, wd, extra)
+    elif wd:
+        qs = {"ac": ["videolist"], "wd": [wd], "pg": [str(start // 100 + 1)]}
+    else:
+        return [], 0
+    try:
+        data = handle_vod(qs, base)
+    except Exception:
+        return [], 0
+    lst = data.get("list") or []
+    total = int(data.get("total") or len(lst))
+    off = start % 100
+    chunk = lst[off:off + limit]
+    out = []
+    for vod in chunk:
+        if not isinstance(vod, dict):
+            continue
+        out.append(_emby_item(vod, _emby_looks_series(vod)))
+    if wd and not parent_id:
+        r_items, r_total = _okemby_list("", 0, limit, wd)
+        out.extend(r_items)
+        total += r_total
+    return out, total
+
+
+def _emby_auth_response(base: str) -> Dict[str, Any]:
+    return {
+        "User": _emby_user(),
+        "SessionInfo": {
+            "Id": "emby-session-1",
+            "UserId": _EMBY_UID,
+            "UserName": "mediahub",
+            "DeviceId": "mediahub-client",
+            "Client": "Mediabrowser",
+            "PlayableMediaTypes": ["Video"],
+            "SupportedCommands": [],
+            "IsAdmin": True,
+        },
+        "AccessToken": _EMBY_TOKEN,
+        "ServerId": _EMBY_SID,
+    }
+
+
+def _emby_route_prefix(path: str) -> bool:
+    for p in ("/System", "/Users", "/Items", "/Videos", "/Shows", "/Sessions",
+              "/DisplayPreferences", "/Devices", "/emby", "/PlaybackInfo", "/UserViews",
+              "/Library", "/Branding", "/Notifications", "/SyncPlay", "/Genres", "/Persons",
+              "/Studios", "/Artists", "/Trailers", "/Localization", "/LiveTv", "/Playlists"):
+        if path == p or path.startswith(p + "/") or path.startswith(p + "."):
+            return True
+    return False
+
+
+def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes, base: str) -> Tuple[str, Any, int]:
+    """返回 (kind, payload, status)：kind = json / redirect / status"""
+    method = (method or "GET").upper()
+    p = path
+    if p.startswith("/emby"):
+        p = p[5:] or "/"
+    parts = [x for x in p.split("/") if x]
+
+    # ---- 系统信息 ----
+    if p == "/System/Info/Public" or p == "/System/Info":
+        return ("json", {"Id": _EMBY_SID, "ServerName": _EMBY_NAME, "Version": _EMBY_VERSION,
+                         "ProductName": "Emby Server", "OperatingSystem": "Linux",
+                         "StartupWizardCompleted": True}, 200)
+    if p == "/System/Configuration/Public":
+        return ("json", {}, 200)
+    if p.startswith("/System/") or p.startswith("/Branding/") or p.startswith("/Notifications"):
+        return ("json", {}, 200)
+
+    # ---- 登录 ----
+    if p == "/Users/AuthenticateByName" and method == "POST":
+        return ("json", _emby_auth_response(base), 200)
+    if p.startswith("/Users/AuthenticateByName"):
+        return ("json", _emby_auth_response(base), 200)
+    if p == "/Users/Public":
+        return ("json", [{"Id": _EMBY_UID, "Name": "mediahub", "HasPassword": False,
+                          "HasConfiguredPassword": False, "PrimaryImageTag": None}], 200)
+
+    # ---- 用户 ----
+    if len(parts) >= 2 and parts[0] == "Users":
+        uid = parts[1]
+        if len(parts) == 2 and method == "GET":
+            return ("json", _emby_user(), 200)
+        if len(parts) == 3 and parts[2] == "Views":
+            vs = _emby_views()
+            return ("json", {"Items": vs, "TotalRecordCount": len(vs)}, 200)
+        if len(parts) == 3 and parts[2] == "Items":
+            parent = _first(qs, "ParentId", "parentId", default="")
+            start = _to_int(_first(qs, "StartIndex", default="0"), 0)
+            limit = _to_int(_first(qs, "Limit", default="50"), 50)
+            if limit <= 0:
+                limit = 50
+            wd = _first(qs, "SearchTerm", default="")
+            extra: Dict[str, str] = {}
+            for k in ("IncludeItemTypes", "ExcludeItemTypes", "SortBy", "SortOrder", "Genres",
+                      "IsMovie", "IsSeries", "Filters", "CollapseBoxSetItems", "IsPlayed"):
+                v = _first(qs, k)
+                if v:
+                    extra[k] = v
+            items, total = _emby_list_items(parent, start, limit, wd, base, extra)
+            return ("json", {"Items": items, "TotalRecordCount": total, "StartIndex": start}, 200)
+        if len(parts) >= 4 and parts[2] == "Items":
+            rest = "/".join(parts[3:])
+            if rest == "Latest":
+                items, total = _emby_list_items("lib:1", 0, 24, "", base)
+                return ("json", items, 200)
+            if rest in ("Resume", "NextUp"):
+                return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+            # /Users/{uid}/Items/{itemId}[/...]
+            if "/Images/" in rest:
+                iid = rest.split("/Images/")[0]
+                return _emby_image(iid, qs, base)
+            if rest.endswith("/PlaybackInfo"):
+                iid = rest[:-len("/PlaybackInfo")]
+                return ("json", _emby_playback_info(iid, base), 200)
+            iid = rest
+            d = _emby_item_detail(iid, base)
+            if d is None:
+                return ("json", {"error": "not found"}, 404)
+            return ("json", d, 200)
+        if len(parts) >= 4 and parts[2] == "PlayedItems":
+            return ("json", {"Played": True}, 200)
+
+    # ---- 批量 items ----
+    if parts and parts[0] == "Items":
+        if len(parts) == 1:
+            return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+        iid = parts[1]
+        rest = "/".join(parts[2:])
+        if rest == "PlaybackInfo":
+            return ("json", _emby_playback_info(iid, base), 200)
+        if rest.startswith("Images/"):
+            return _emby_image(iid, qs, base)
+        if rest == "":
+            d = _emby_item_detail(iid, base)
+            if d is None:
+                return ("json", {"error": "not found"}, 404)
+            return ("json", d, 200)
+        return ("json", {}, 200)
+
+    # ---- 播放流 ----
+    if parts and parts[0] == "Videos":
+        iid = parts[1] if len(parts) > 1 else ""
+        if "stream" in "/".join(parts[2:]) or (len(parts) >= 3 and "stream" in parts[2]):
+            url = _emby_stream_url(iid, base)
+            if not url:
+                return ("json", {"error": "no url"}, 404)
+            return ("redirect", url, 302)
+        return ("json", {}, 200)
+
+    # ---- 剧集 ----
+    if parts and parts[0] == "Shows":
+        sid = parts[1] if len(parts) > 1 else ""
+        rest = "/".join(parts[2:])
+        vod = _emby_vod_detail(sid)
+        if not vod:
+            # 免扫4K 远程 Emby 的剧集
+            try:
+                if rest == "Seasons":
+                    return ("json", _okemby_get("/Shows/%s/Seasons" % sid,
+                                                {"UserId": _OKEMBY_UID}), 200)
+                if rest == "Episodes":
+                    pr = {"UserId": _OKEMBY_UID}
+                    _sid = _first(qs, "SeasonId", default="")
+                    if _sid:
+                        pr["SeasonId"] = _sid
+                    return ("json", _okemby_get("/Shows/%s/Episodes" % sid, pr), 200)
+                if rest == "":
+                    d = _okemby_detail(sid, base)
+                    if d:
+                        return ("json", d, 200)
+            except Exception as exc:
+                print("[host] 免扫4K Emby shows 失败: %s" % exc)
+            return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+        eps = _emby_episodes_from_vod(vod)
+        if rest == "":
+            item = _emby_item(vod, True)
+            return ("json", item, 200)
+        if rest == "Seasons":
+            seasons: Dict[int, Tuple[str, int]] = {}
+            for e in eps:
+                s = int(e.get("season") or 1)
+                cnt = seasons.get(s, (e.get("season_name") or "", 0))[1] + 1
+                seasons[s] = (e.get("season_name") or "", cnt)
+            items = [_emby_season_item(s, seasons[s][0], vod, seasons[s][1]) for s in sorted(seasons)]
+            return ("json", {"Items": items, "TotalRecordCount": len(items)}, 200)
+        if rest == "Episodes":
+            season_id = _first(qs, "SeasonId", default="")
+            if season_id:
+                _, _, season = _emby_item_id_parts(season_id)
+            else:
+                season = 0
+            items = []
+            for i, e in enumerate(eps):
+                if season and int(e.get("season") or 1) != season:
+                    continue
+                items.append(_emby_episode_item(e, vod, i))
+            return ("json", {"Items": items, "TotalRecordCount": len(items)}, 200)
+        return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+
+    # ---- 会话/进度 ----
+    if p.startswith("/Sessions"):
+        return ("status", None, 204)
+    if p.startswith("/DisplayPreferences") or p.startswith("/Users"):
+        return ("json", {}, 200)
+
+    # 兜底
+    if method == "GET":
+        return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+    return ("status", None, 204)
+
+
+def _emby_image(item_id: str, qs: Dict[str, List[str]], base: str) -> Tuple[str, Any, int]:
+    """把图片请求 302 到封面地址。"""
+    kind, vid, num = _emby_item_id_parts(item_id)
+    vod = _emby_vod_detail(vid)
+    if not vod:
+        maxw = _first(qs, "maxWidth", default="400")
+        return ("redirect", "%s/emby/Items/%s/Images/Primary?maxWidth=%s&api_key=%s"
+                % (_OKEMBY_HOST, urllib.parse.quote(str(item_id)), maxw, _OKEMBY_TOKEN), 302)
+    pic = str(vod.get("vod_pic") or "")
+    if not pic:
+        return ("status", None, 404)
+    if pic.startswith("{BASE}"):
+        pic = pic.replace("{BASE}", base)
+    return ("redirect", pic, 302)
+
+
+def _emby_stream_url(item_id: str, base: str) -> str:
+    kind, vid, num = _emby_item_id_parts(item_id)
+    vod = _emby_vod_detail(vid)
+    if not vod:
+        return "%s/emby/Videos/%s/stream?static=true&api_key=%s" % (
+            _OKEMBY_HOST, urllib.parse.quote(str(item_id)), _OKEMBY_TOKEN)
+    eps = _emby_episodes_from_vod(vod)
+    if kind == "ep":
+        if 0 <= num < len(eps):
+            return str(eps[num].get("url") or "")
+        return ""
+    if eps:
+        return str(eps[0].get("url") or "")
+    return ""
+
+
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
     base = "%s://%s" % (proto, host_header)
     bundle = _easy_bundle()
@@ -1568,6 +2231,7 @@ h1{font-size:21px} li{margin:6px 0} .muted{color:#6b7e86}</style></head>
   <li>TVBox 配置地址：<code>__BASE__/tvbox.json</code></li>
   <li>影视仓「线路合集」地址：<code>__BASE__/ysc.json</code></li>
   <li><b>免扫4K 专区（MediaHub + 20 个免扫4K站点，含 jar）：</b><code>__BASE__/easy4k.json</code></li>
+  <li><b>Emby 客户端（爆米花 / SenPlayer / CapyPlayer）：</b>服务器地址 <code>__BASE__</code>，用户名密码随便填（里面含 9 个 MediaHub 库 + 12 个「免扫4K」库）</li>
   <li>或直接把 CMS 接口当源：<code>__BASE__/api.php/provide/vod/</code>（type=1）</li>
   <li>试一下列表：<a href="/api.php/provide/vod/?ac=list">/api.php/provide/vod/?ac=list</a></li>
   <li>搜索：<code>/api.php/provide/vod/?ac=videolist&amp;wd=繁花&amp;pg=1</code></li>
@@ -1721,11 +2385,52 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._send(b"", "text/plain", 204)
 
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle()
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle()
+
+    def _read_body(self) -> bytes:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if n <= 0:
+            return b""
+        try:
+            return self.rfile.read(min(n, 1 << 20))
+        except Exception:
+            return b""
+
     def _handle(self) -> None:
         try:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            if _emby_route_prefix(path):
+                _host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                _proto = self.headers.get("X-Forwarded-Proto") or "http"
+                _base = "%s://%s" % (_proto, _host)
+                _body = self._read_body()
+                _epath = urllib.parse.unquote(parsed.path)
+                _kind, _payload, _status = emby_dispatch(self.command, _epath, qs, _body, _base)
+                if _kind == "json":
+                    self._send_json(_payload, _status)
+                elif _kind == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", str(_payload))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_response(_status or 204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                return
 
             if path == "/api.php/provide/vod":
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
