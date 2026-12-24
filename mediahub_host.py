@@ -1368,105 +1368,109 @@ def get_easy_jar() -> Optional[bytes]:
         return None
 
 
-# ===================== 外站 CMS 代理（补封面 / 补 list 数据 / 防盗链映射） =====================
-_EXT_CMS = {
-    "feikuai": {"base": "https://feikuai.in", "referer": "https://feikuai.in/"},
-    "mj2046": {"base": "https://www.mj2046.cc", "referer": "https://www.mj2046.cc/"},
-    "bahaotv": {"base": "https://www.bahaotv.com", "referer": "https://www.bahaotv.com/"},
-}
-_EXT_CACHE: Dict[str, Tuple[float, Any]] = {}
-_EXT_TTL = 180.0
-_EXT_LOCK = threading.Lock()
+# ===================== 夜月TV（网页放映厅）CMS 代理 =====================
+_YUE_BASES = [
+    "https://2135734210314555392.app.workbuddy.host",   # 新域名（shoturl.cn/D3t6dM）
+    "https://ad08329c281ba6d90.app.workbuddy.host",     # 老域名（tinyurl.com/yuetv4k）
+]
+_YUE_SC = "GF6QWGQL45"
+_YUE_HEADERS = {"User-Agent": "okhttp/3.10.0", "Referer": "https://2135734210314555392.app.workbuddy.host/"}
+_YUE_CACHE: Dict[str, Tuple[float, Any]] = {}
+_YUE_TTL = 180.0
 
 
-def _ext_get_json(url: str, referer: str = "", timeout: int = 20) -> Any:
-    hdr = {"User-Agent": "okhttp/3.10.0"}
-    if referer:
-        hdr["Referer"] = referer
-    req = urllib.request.Request(url, headers=hdr)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+def _yue_get(path: str, params: Dict[str, Any]) -> Any:
+    q = dict(params or {})
+    q["sharecode"] = _YUE_SC
+    last_exc: Any = None
+    for base in _YUE_BASES:
+        try:
+            url = base + path + "?" + urllib.parse.urlencode(q)
+            req = urllib.request.Request(url, headers=_YUE_HEADERS)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc if last_exc else RuntimeError("yue unavailable")
 
 
-def _ext_fix_pics(items: List[Any], key: str, base_url: str) -> None:
-    """把封面统一改成走本机 /img 代理（带 Referer，能过防盗链）。"""
-    cfg = _EXT_CMS.get(key) or {}
-    origin = cfg.get("base", "")
-    for it in items or []:
-        if not isinstance(it, dict):
-            continue
-        pic = str(it.get("vod_pic") or "").strip()
-        if not pic:
-            continue
-        if pic.startswith("//"):
-            pic = "https:" + pic
-        elif pic.startswith("/"):
-            pic = origin + pic
-        if base_url and pic.startswith("http") and "/img?" not in pic:
-            it["vod_pic"] = "%s/img?u=%s&k=%s" % (base_url, urllib.parse.quote(pic, safe=""), key)
+def _yue_item_to_vod(it: Any) -> Dict[str, Any]:
+    it = it if isinstance(it, dict) else {}
+    return {
+        "vod_id": "%s|%s" % (str(it.get("src") or ""), str(it.get("id") or "")),
+        "vod_name": str(it.get("name") or ""),
+        "vod_pic": str(it.get("pic") or ""),
+        "vod_remarks": str(it.get("remarks") or ""),
+        "vod_year": str(it.get("year") or ""),
+        "vod_actor": str(it.get("actor") or ""),
+        "type_name": str(it.get("type") or ""),
+        "vod_play_from": str(it.get("src_name") or "夜月TV"),
+        "vod_play_url": "",
+    }
 
 
-def handle_ext_cms(key: str, qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
-    """转发外站 CMS 接口：ac=list 时补上带封面的列表；封面统一改写为本机 /img 代理。"""
-    cfg = _EXT_CMS.get(key) or {}
-    origin = cfg.get("base") or ""
-    referer = cfg.get("referer") or ""
-    ac = _first(qs, "ac", default="list").lower()
-    ck = "%s|%s" % (key, "|".join("%s=%s" % (k, ",".join(qs[k])) for k in sorted(qs)))
-    now = time.time()
-    with _EXT_LOCK:
-        hit = _EXT_CACHE.get(ck)
-    if hit and (now - hit[0]) < _EXT_TTL:
-        data = copy.deepcopy(hit[1])
-        _ext_fix_pics(data.get("list") or [], key, base_url)
-        return data
-
-    out: Dict[str, Any] = {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1,
-                           "limit": "20", "total": 0, "list": [], "class": []}
+def _yue_detail(vod_id: str) -> Optional[Dict[str, Any]]:
+    src, _, vid = str(vod_id or "").partition("|")
+    if not src or not vid:
+        return None
     try:
-        if ac == "list":
-            d = _ext_get_json(origin + "/api.php/provide/vod/?ac=list", referer)
-            classes = d.get("class") or [] if isinstance(d, dict) else []
-            out["class"] = classes
-            # 用第一类的 videolist 补一个带封面的列表（外站的 ac=list 不返回 vod_pic）
-            if classes:
-                t0 = classes[0].get("type_id") or classes[0].get("type") or 1
-                v = _ext_get_json(
-                    origin + "/api.php/provide/vod/?ac=videolist&pg=1&t=%s" % urllib.parse.quote(str(t0)),
-                    referer)
-                if isinstance(v, dict):
-                    out["list"] = v.get("list") or []
-                    out["total"] = v.get("total", 0)
-                    out["pagecount"] = v.get("pagecount", 1)
-        else:
-            url = origin + "/api.php/provide/vod/?" + urllib.parse.urlencode(
-                {k: ",".join(v) for k, v in qs.items()}, doseq=False)
-            d = _ext_get_json(url, referer, timeout=25)
-            if isinstance(d, dict):
-                out = d
-    except Exception as exc:
-        print("[host] ext cms %s 失败: %s" % (key, exc))
+        d = _yue_get("/api/web/detail", {"src": src, "id": vid})
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not d.get("name"):
+        return None
+    parts: List[str] = []
+    for i, e in enumerate(d.get("episodes") or []):
+        if not isinstance(e, dict):
+            continue
+        nm = str(e.get("name") or ("第%d集" % (i + 1)))
+        url = str(e.get("url") or "")
+        if url:
+            parts.append("%s$%s" % (nm, url))
+    vod = _yue_item_to_vod(d)
+    vod["vod_play_url"] = "#".join(parts)
+    vod["vod_content"] = str(d.get("content") or "")
+    vod["vod_area"] = str(d.get("area") or "")
+    return vod
 
-    with _EXT_LOCK:
-        _EXT_CACHE[ck] = (now, copy.deepcopy(out))
-        if len(_EXT_CACHE) > 200:
-            for k in list(_EXT_CACHE)[:80]:
-                _EXT_CACHE.pop(k, None)
-    data = copy.deepcopy(out)
-    _ext_fix_pics(data.get("list") or [], key, base_url)
+
+def handle_yue_vod(qs: Dict[str, List[str]]) -> Dict[str, Any]:
+    """夜月TV 网页放映厅 → TVBox CMS 协议（只有搜索+详情，没有分类列表 API）。"""
+    wd = _first(qs, "wd", "keyword", "k", "key")
+    ids = _first(qs, "ids", "id")
+    ck = "ids=%s|wd=%s" % (ids, wd)
+    now = time.time()
+    hit = _YUE_CACHE.get(ck)
+    if hit and (now - hit[0]) < _YUE_TTL:
+        return copy.deepcopy(hit[1])
+    data = _handle_yue_core(wd, ids)
+    _YUE_CACHE[ck] = (now, copy.deepcopy(data))
+    if len(_YUE_CACHE) > 300:
+        for k in list(_YUE_CACHE)[:100]:
+            _YUE_CACHE.pop(k, None)
     return data
 
 
-def _extra_cms_sites(base: str) -> List[Dict[str, Any]]:
-    """3 个外站 CMS 源，统一走本机 /ext 代理。"""
-    return [
-        {"key": "feikuai", "name": "飞快TV", "type": 1, "api": base + "/ext/feikuai/api.php/provide/vod/",
-         "searchable": 1, "quickSearch": 1, "filterable": 0},
-        {"key": "mj2046", "name": "美剧2046", "type": 1, "api": base + "/ext/mj2046/api.php/provide/vod/",
-         "searchable": 0, "quickSearch": 0, "filterable": 0},
-        {"key": "bahaotv", "name": "八号影视", "type": 1, "api": base + "/ext/bahaotv/api.php/provide/vod/",
-         "searchable": 0, "quickSearch": 0, "filterable": 0},
-    ]
+def _handle_yue_core(wd: str, ids: str) -> Dict[str, Any]:
+    if ids:
+        out: List[Any] = []
+        for part in [x for x in re.split(r"[,\s]+", ids) if x]:
+            v = _yue_detail(part)
+            if v:
+                out.append(v)
+        return {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1, "limit": str(len(out)),
+                "total": len(out), "list": out}
+    if wd:
+        try:
+            d = _yue_get("/api/web/search", {"wd": wd})
+        except Exception:
+            d = {}
+        items = d.get("items") if isinstance(d, dict) else []
+        lst = [_yue_item_to_vod(it) for it in (items or []) if isinstance(it, dict)]
+        return {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1, "limit": str(len(lst)),
+                "total": len(lst), "list": lst}
+    return {"code": 1, "msg": "数据列表", "page": 1, "pagecount": 1, "limit": "20", "total": 0,
+            "list": [], "class": []}
 
 
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
@@ -1480,7 +1484,15 @@ def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]
         "searchable": 1,
         "quickSearch": 1,
         "filterable": 0,
-    }] + list(bundle.get("sites") or []) + _extra_cms_sites(base)
+    }, {
+        "key": "yue",
+        "name": "夜月TV·网页放映厅",
+        "type": 1,
+        "api": base + "/yue/api.php/provide/vod/",
+        "searchable": 1,
+        "quickSearch": 1,
+        "filterable": 0,
+    }] + list(bundle.get("sites") or [])
     return {
         "spider": base + "/easyjar;md5;" + EASY_JAR_MD5,
         "sites": sites,
@@ -1514,7 +1526,16 @@ def build_tvbox_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
                 "quickSearch": 1,
                 "filterable": 0,
             },
-        ] + _extra_cms_sites(base),
+            {
+                "key": "yue",
+                "name": "夜月TV·网页放映厅",
+                "type": 1,
+                "api": base + "/yue/api.php/provide/vod/",
+                "searchable": 1,
+                "quickSearch": 1,
+                "filterable": 0,
+            },
+        ],
         "lives": [],
         "parses": [],
         "flags": [],
@@ -1715,16 +1736,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(data, ensure_ascii=False).replace("{BASE}", base).encode("utf-8")
                 self._send(body, "application/json; charset=utf-8")
                 return
-            if path.startswith("/ext/") and path.endswith("/api.php/provide/vod"):
-                parts = path.split("/")
-                key = parts[2] if len(parts) > 2 else ""
-                if key in _EXT_CMS:
-                    host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
-                    proto = self.headers.get("X-Forwarded-Proto") or "http"
-                    base = "%s://%s" % (proto, host)
-                    data = handle_ext_cms(key, qs, base)
-                    self._send_json(data)
-                    return
+            if path == "/yue/api.php/provide/vod":
+                self._send_json(handle_yue_vod(qs))
+                return
             if path == "/play":
                 play_id = _first(qs, "e", "id", default="")
                 flag = _first(qs, "f", "flag", default="")
@@ -1769,9 +1783,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/img", "/image"):
                 img_url = _first(qs, "u", "url", default="")
-                k = _first(qs, "k", default="")
-                ref = (_EXT_CMS.get(k) or {}).get("referer", "") if k else ""
-                data, ctype = _fetch_image(img_url, referer=ref)
+                data, ctype = _fetch_image(img_url)
                 if data:
                     self._send(data, ctype, max_age=86400 * 7)
                 else:
