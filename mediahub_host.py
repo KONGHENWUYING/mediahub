@@ -683,7 +683,7 @@ def _get_lookup_pool():
         with _POOL_LOCK:
             if _LOOKUP_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _LOOKUP_POOL = ThreadPoolExecutor(max_workers=8)
+                _LOOKUP_POOL = ThreadPoolExecutor(max_workers=24)
     return _LOOKUP_POOL
 
 
@@ -693,7 +693,7 @@ def _get_tmdb_pool():
         with _POOL_LOCK:
             if _TMDB_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
-                _TMDB_POOL = ThreadPoolExecutor(max_workers=16)
+                _TMDB_POOL = ThreadPoolExecutor(max_workers=32)
     return _TMDB_POOL
 
 
@@ -920,7 +920,7 @@ def _with_poster(items: List[Any], base: str = "", fast: bool = False) -> List[A
             if lookup_title and base:
                 pending.append((it, lookup_title, year))
     if pending and not fast:
-        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.0, workers=10)
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.2, workers=10)
         for it, title, year in pending:
             durl = _douban_peek(title, year)
             if durl:
@@ -1096,6 +1096,18 @@ def _warm_one(qs: Dict[str, List[str]]) -> None:
         return                      # 抓失败不写缓存（避免把空页写进缓存 → 播放器以为没数据）
     with _VOD_CACHE_LOCK:
         _VOD_CACHE[_vod_cache_key(qs)] = (time.time(), copy.deepcopy(data))
+    # 列表缓存好之后，后台把这一页的海报也查掉（用户翻到这页时海报已在缓存里）
+    try:
+        pairs = []
+        for it in (data.get("list") or []):
+            if isinstance(it, dict):
+                title, year = _poster_lookup_key(it)
+                if title:
+                    pairs.append((title, year))
+        if pairs:
+            _douban_prefetch(pairs, budget=0.05)
+    except Exception:
+        pass
 
 
 def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
