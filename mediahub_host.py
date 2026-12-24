@@ -1313,6 +1313,7 @@ h1{font-size:21px} li{margin:6px 0} .muted{color:#6b7e86}</style></head>
 <ul>
   <li>TVBox 配置地址：<code>__BASE__/tvbox.json</code></li>
   <li>影视仓「线路合集」地址：<code>__BASE__/ysc.json</code></li>
+  <li><b>免扫4K 专区（MediaHub + 20 个免扫4K站点，含 jar）：</b><code>__BASE__/easy4k.json</code></li>
   <li>或直接把 CMS 接口当源：<code>__BASE__/api.php/provide/vod/</code>（type=1）</li>
   <li>试一下列表：<a href="/api.php/provide/vod/?ac=list">/api.php/provide/vod/?ac=list</a></li>
   <li>搜索：<code>/api.php/provide/vod/?ac=videolist&amp;wd=繁花&amp;pg=1</code></li>
