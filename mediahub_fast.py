@@ -279,8 +279,38 @@ class Server(H.Handler):
     def log_message(self,fmt,*args):
         # Avoid logging search terms, image query strings and client identifiers.
         pass
+    def _read_body(self):
+        # Cache the request body: it may be read once to merge POST params, then
+        # again by the Emby layer (authentication etc.).
+        if getattr(self,'_body_cache',None) is not None: return self._body_cache
+        try: n=int(self.headers.get('Content-Length') or 0)
+        except Exception: n=0
+        data=b''
+        if n>0:
+            try: data=self.rfile.read(min(n,1<<20))
+            except Exception: pass
+        self._body_cache=data
+        return data
     def _handle(self):
+        self._body_cache=None
+        if self.command=='POST':
+            body=self._read_body()
+            text=body[:400].decode('utf-8','ignore').strip()
+            # Some TVBox forks send CMS params as an x-www-form-urlencoded body.
+            parts=text.split('&')
+            keys={p.split('=',1)[0] for p in parts if '=' in p}
+            if (text and not text.startswith(('{','[')) and '\n' not in text
+                    and re.fullmatch(r"[A-Za-z0-9_%=&+.\-]+",text)
+                    and keys & {'ac','ids','id','wd','t','pg','page','keyword'}):
+                sep='' if self.path.endswith(('?','&')) else ('&' if '?' in self.path else '?')
+                self.path=self.path+sep+text
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
+        if path=='/api.php/provide/vod':
+            _p=U.parse_qs(U.urlsplit(self.path).query)
+            with LOCK:
+                REPORT['cms_reqs']=REPORT.get('cms_reqs',0)+1
+                if _p.get('ids') or _p.get('id'): REPORT['cms_detail']=REPORT.get('cms_detail',0)+1
+                if self.command=='POST': REPORT['cms_post']=REPORT.get('cms_post',0)+1
         m=re.fullmatch(r'(?:/emby)?/Items/([^/]+)/Images/Primary(?:/0)?(?:\.jpg)?',path,re.I)
         key=path[8:] if path.startswith('/mh-art/') else (m.group(1) if m else '')
         vid=H._emby_item_id_parts(key)[1]
