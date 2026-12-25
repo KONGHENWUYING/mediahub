@@ -1692,7 +1692,12 @@ def _emby_year(vod: Dict[str, Any]) -> int:
 
 def _emby_vod_detail(vod_id: str) -> Optional[Dict[str, Any]]:
     try:
-        data = handle_vod({"ac": ["detail"], "ids": [vod_id]}, "{BASE}")
+        # Emby 详情不解析 dav 直链（否则一条剧集要 4–20 秒）；播放时再解析
+        setattr(SPIDER, "_emby_no_inline", True)
+        try:
+            data = handle_vod({"ac": ["detail"], "ids": [vod_id]}, "{BASE}")
+        finally:
+            setattr(SPIDER, "_emby_no_inline", False)
     except Exception:
         return None
     lst = data.get("list") or []
@@ -2297,13 +2302,36 @@ def _emby_stream_url(item_id: str, base: str) -> str:
         return "%s/emby/Videos/%s/stream?static=true&api_key=%s" % (
             _OKEMBY_HOST, urllib.parse.quote(str(item_id)), _OKEMBY_TOKEN)
     eps = _emby_episodes_from_vod(vod)
+    raw = ""
     if kind == "ep":
         if 0 <= num < len(eps):
-            return str(eps[num].get("url") or "")
+            raw = str(eps[num].get("url") or "")
+    elif eps:
+        raw = str(eps[0].get("url") or "")
+    if not raw:
         return ""
-    if eps:
-        return str(eps[0].get("url") or "")
-    return ""
+    if "/play?e=" in raw or raw.startswith("/play?"):
+        # 详情没内联直链时给的是宿主 /play 链接 → 直接取出 e 去解析 dav 直链
+        # （不能 302 到 /play，那样视频字节会走 Render 代理，太慢）
+        try:
+            _q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+            _e = (_q.get("e") or [""])[0]
+            if _e:
+                _r = SPIDER.playerContent("MediaHub", _e)
+                if isinstance(_r, dict) and str(_r.get("url") or "").startswith("http"):
+                    return str(_r.get("url"))
+        except Exception as exc:
+            print("[host] Emby 播放地址解析失败: %s" % exc)
+    if re.match(r"^https?://", raw):
+        return raw
+    # 剧集 id 形如 "资源id|base64" → 现解析成 dav 直链（带缓存）
+    try:
+        url = resolve_play(raw)
+        if url and url.startswith("http"):
+            return url
+    except Exception:
+        pass
+    return raw
 
 
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:

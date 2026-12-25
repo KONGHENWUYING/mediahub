@@ -2354,6 +2354,8 @@ class MediaHubSpider(HongChenXian):
 
     def _mh_inline_dav(self, rid: str, lines: List[Tuple[str, str]], video_count: int) -> List[Tuple[str, str]]:
         """把每集播放地址换成可直接播放的 dav 直链（超过上限则保留 /play 兜底 id）。"""
+        if getattr(self, "_emby_no_inline", False):
+            return lines      # Emby 层：详情不解析直链（太快），播放时再解析
         detail_cfg = self.config.get("detail", default={}) or {}
         if not detail_cfg.get("dav_inline", True):
             return lines
