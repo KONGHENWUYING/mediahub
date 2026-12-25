@@ -1,0 +1,328 @@
+"""MediaHub overlay. Load this entry point instead of the original host; no changes to remote libraries."""
+import concurrent.futures as cf
+import io, json, os, re, sys, threading, time, urllib.parse as U
+from pathlib import Path
+import requests
+import mediahub_host as H
+
+ROOT = Path(__file__).resolve().parent
+SNAP = ROOT / 'snapshots.json'
+VERSION = 'mh-covers-3'
+LOCK = threading.RLock()
+REFRESH = cf.ThreadPoolExecutor(2, thread_name_prefix='covers')
+BUSY = set()
+GOOD, LAST, REFS, BY_ID = {}, {}, {}, {}
+CARDS = {}
+REPORT = dict(cover_version=VERSION, baked_posters=0, snapshot_classes=0,
+              snapshot_rows=0, snapshot_posters=0, snapshot_time=0, snapshot_source='none')
+TTL = 6*3600
+IMG = re.compile(r'https://(?:image\.tmdb\.org/t/p/(?:w185|w342|w500)/[A-Za-z0-9_.-]+|img[0-9]*\.doubanio\.com/view/(?:subject|photo)/[a-zA-Z0-9_./-]+)\Z')
+UID = re.compile('[0-9a-f]{64}\\Z')
+ORIG_IMG, ORIG_EMBY, ORIG_VIEWS = H._fetch_image, H._emby_image, H._emby_views
+ORIG_CLS, ORIG_LOOKUP = H.get_classes, H._douban_lookup
+ORIG_HANDLE = H.handle_vod
+
+def clean(u):
+    return u if isinstance(u,str) and len(u)<300 and IMG.fullmatch(u) and '..' not in u else ''
+
+def extract(pic):
+    if '/img?u=' in pic:
+        pic=U.parse_qs(U.urlsplit(pic).query).get('u',[''])[0]
+    return clean(pic)
+
+def classes():
+    if H.CLASSES is None and callable(getattr(H.SPIDER, '_mh_classes', None)):
+        with H.CLASS_LOCK:
+            if H.CLASSES is None:
+                H.CLASSES=[dict(type_id=str(i),type_name=str(c['type_name']),_tid=str(c['type_id']))
+                           for i,c in enumerate(H.SPIDER._mh_classes(),1)]
+    return ORIG_CLS()
+
+def ck(title,year): return title.strip()+'|'+str(year or '')
+
+def remember(k,u,stamp=None):
+    if not clean(u): return
+    stamp=time.time() if stamp is None else stamp
+    with LOCK:
+        GOOD[k]=(stamp,u)
+        if len(GOOD)>12000:
+            for old in list(GOOD)[:1500]:
+                GOOD.pop(old,None); LAST.pop(old,None)
+    with H._DOUBAN_LOCK: H._DOUBAN_CACHE[k]=(stamp,u)
+
+def peek(title,year=''):
+    # Leave a good URL usable when the metadata cache expires or a refresh fails.
+    k=ck(title,year)
+    with LOCK: old=GOOD.get(k,(0,''))
+    with H._DOUBAN_LOCK: hit=H._DOUBAN_CACHE.get(k,(0,''))
+    if hit[0]>old[0] and clean(hit[1]):
+        remember(k,hit[1],hit[0]); return hit[1]
+    return old[1]
+
+def lookup(t,y,budget=4.0):
+    k=ck(t,y); old=peek(t,y)
+    try:
+        got=clean(ORIG_LOOKUP(t,y,budget))
+        if got:
+            remember(k,got); return got
+    except Exception: pass
+    if old: remember(k,old,time.time()-TTL)
+    return old
+
+def schedule(pairs):
+    def work(t,y,k):
+        try: lookup(t,y,2.8)
+        finally:
+            with LOCK: BUSY.discard(k)
+    for t,y in pairs:
+        if not t: continue
+        k=ck(t,y); now=time.time()
+        with LOCK:
+            if len(BUSY)>=100: break
+            if k in BUSY or now-LAST.get(k,0)<300: continue
+            if now-GOOD.get(k,(0,''))[0]<TTL: continue
+            BUSY.add(k); LAST[k]=now
+            if len(LAST)>16000:
+                for old in list(LAST)[:2500]: LAST.pop(old,None)
+        try: REFRESH.submit(work,t,y,k)
+        except RuntimeError:
+            with LOCK: BUSY.discard(k)
+            return
+
+def resolve(vid,t,y,existing=''):
+    u=peek(t,y) or extract(existing)
+    with LOCK:
+        if UID.fullmatch(vid):
+            if u or vid not in REFS: REFS[vid]=(t,y)
+            if u: BY_ID[vid]=u
+            if len(REFS)>7000:
+                for old in list(REFS)[:1200]: REFS.pop(old,None); BY_ID.pop(old,None)
+            u=u or BY_ID.get(vid,'')
+    return u
+
+def posters(items,base='',fast=False):
+    todo=[]
+    for row in items:
+        if not isinstance(row,dict): continue
+        vid=str(row.get('vod_id','')); t,y=H._poster_lookup_key(row)
+        if not UID.fullmatch(vid): continue
+        u=resolve(vid,t,y,str(row.get('vod_pic') or ''))
+        root=base or '{BASE}'
+        if u: row['vod_pic']=root+'/img?u='+U.quote(u,safe='')
+        else: row['vod_pic']=root+'/mh-art/'+vid+'?v='+str(int(time.time()/300))
+        if not fast: todo.append((t,y))
+    if todo: schedule(todo)
+    return items
+
+def read_baked():
+    try: data=json.loads((ROOT/'posters.json').read_text('utf-8'))
+    except (ValueError,OSError): data={}
+    if not isinstance(data,dict): data={}
+    for k,u in data.items():
+        if clean(u): remember(k,u)
+    REPORT['baked_posters']=len(GOOD)
+    return len(GOOD)
+
+# Preload only non-personal, read-only category metadata, never URLs for playback.
+FIELDS=('vod_id','vod_name','vod_year','vod_remarks','vod_class')
+def install_snapshot(doc,source='file'):
+    ts=int(doc['generated_at']); now=time.time()
+    if not 0<ts<now+600 or ts<=REPORT['snapshot_time']: return False
+    if source!='file' and now-ts>48*3600: return False
+    loaded={}; mapped=0; count=0; assets={}
+    for c in classes():
+        key=c['_tid']; part=doc['classes'][key]; rows=[]
+        for row in part['items']:
+            x={f:str(row.get(f) or '')[:600] for f in FIELDS}
+            if not UID.fullmatch(x['vod_id']) or not x['vod_name'] or any('{BASE}' in v for v in x.values()):
+                raise ValueError('invalid snapshot row')
+            u=extract(str(row.get('vod_pic') or ''))
+            if u:
+                assets[x['vod_id']]=(H._poster_lookup_key(x),u); mapped+=1
+            rows.append(x)
+        total=int(part['total']); n=int(part['limit'])
+        if n!=100 or len(rows)!=min(100,total) or not 0<total<10000000: raise ValueError('partial page')
+        loaded[c['type_id']]=H._wrap_list(rows,1,(total+99)//100,total,100)
+        count+=len(rows)
+    for vid,((t,y),u) in assets.items():
+        k=ck(t,y)
+        remember(k,u)
+        with LOCK: REFS[vid]=(t,y); BY_ID[vid]=u
+    for tid,d in loaded.items():
+        pics=[assets[r['vod_id']][1] for r in d['list'] if r['vod_id'] in assets]
+        if pics: CARDS['lib:'+tid]=pics[0]
+    with H._VOD_CACHE_LOCK:
+        for tid,d in loaded.items():
+            for ac in ('list','videolist','detail','class'):
+                for t in ([tid,''] if tid=='1' else [tid]):
+                    key=H._vod_cache_key({'ac':[ac],'t':[t],'pg':['1']})
+                    if H._VOD_CACHE.get(key,(0,))[0]>=ts: continue
+                    item=d.copy()
+                    if ac in ('list','class') or not t: item['class']=H.public_classes()
+                    H._VOD_CACHE[key]=(ts,item)
+    REPORT.update(snapshot_time=ts,snapshot_classes=len(loaded),snapshot_rows=count,
+                  snapshot_posters=mapped,snapshot_source=source)
+    print('[mh] snapshot',source,count,mapped,flush=True)
+    return True
+
+def pull(url):
+    while True:
+        try:
+            with requests.get(url,timeout=(4,8),allow_redirects=False,stream=True) as r:
+                if r.status_code==200:
+                    buf=bytearray()
+                    for part in r.iter_content(32768):
+                        buf.extend(part)
+                        if len(buf)>1200000: raise ValueError('too large')
+                    install_snapshot(json.loads(buf.decode('utf-8')),'cdn')
+        except Exception as e: print('[mh] snapshot fallback',type(e).__name__)
+        time.sleep(3600)
+
+def boot():
+    n=read_baked()
+    if SNAP.is_file():
+        try: install_snapshot(json.loads(SNAP.read_text('utf-8')))
+        except Exception as e: print('[mh] invalid snapshot; use live lists',type(e).__name__)
+    url=os.getenv('MH_SNAPSHOT_URL','').strip()
+    if re.fullmatch(r'https://[a-zA-Z0-9-]+\.(?:github\.io|pages\.dev)/[a-zA-Z0-9_/-]*snapshots\.json',url):
+        threading.Thread(target=pull,args=(url,),daemon=True).start()
+    return n
+
+def vod(qs,base_url=''):
+    # Every caller sees the correct origin; pre-warmed data always uses {BASE}.
+    k=H._vod_cache_key(qs)
+    result=ORIG_HANDLE(qs,'{BASE}')
+    if not result.get('list'):
+        with H._VOD_CACHE_LOCK:
+            if not H._VOD_CACHE.get(k,(0,{}))[1].get('list'): H._VOD_CACHE.pop(k,None)
+    return result
+
+def pending(vid): return str(int(time.time()/300)) if not BY_ID.get(vid) else BY_ID[vid]
+
+def tag(row):
+    vid=str(row.get('vod_id') or '')
+    return H._emby_tag(VERSION+':'+vid+':'+pending(vid))
+
+def views():
+    out=ORIG_VIEWS()
+    for c in out:
+        asset=CARDS.get(c['Id'])
+        if asset: c['ImageTags']={'Primary':H._emby_tag(VERSION+asset)}
+    return out
+
+def valid(data):
+    return (data[:3]==b'\xff\xd8\xff' or data.startswith(b'\x89PNG\r\n\x1a\n') or data[8:12]==b'WEBP')
+
+def image(u,referer=''):
+    if not clean(u): return b'','image/jpeg'
+    data,ct=ORIG_IMG(u,referer)
+    if not valid(data):
+        with H._IMG_LOCK: H._IMG_CACHE.pop(u,None)
+        return b'','image/jpeg'
+    if data[:3]==b'\xff\xd8\xff': ct='image/jpeg'
+    return data,ct
+
+def serve_art(vid,width=300):
+    if vid in CARDS: u=CARDS[vid]
+    else:
+        with LOCK: pair=REFS.get(vid)
+        if not pair: return ('status',None,404)
+        t,y=pair; u=resolve(vid,t,y)
+        if not u:
+            schedule([pair]); return ('status',None,404)
+    small=u.replace('/t/p/w342/','/t/p/w185/')
+    urls=[small,u] if width<=240 else [u,small]
+    for url in dict.fromkeys(urls):
+        data,ct=image(url)
+        if data: return 'bytes',(data,ct),200
+    return 'status',None,502
+
+def emby(iid,qs,base):
+    kind,vid,num=H._emby_item_id_parts(iid)
+    if not UID.fullmatch(vid) and vid not in CARDS: return ORIG_EMBY(iid,qs,base)
+    if vid not in CARDS and vid not in REFS:
+        row=H._emby_vod_detail(vid)
+        if row: posters([row],'{BASE}')
+    return serve_art(vid,H._to_int(H._first_ci(qs,'maxWidth','width','w'),300))
+
+# Only genuinely missing artwork gets a short-lived, text-free collection tile.
+from functools import lru_cache
+@lru_cache(maxsize=8)
+def tile(n):
+    from PIL import Image, ImageDraw
+    colors=[('#15293F','#23688A'),('#302351','#AE4F74'),('#142C31','#29968C'),('#182557','#5768BE'),('#342345','#8B6893'),('#3A2240','#BF604F'),('#17254D','#328CA8'),('#143339','#307487')]
+    from PIL.ImageColor import getrgb
+    a,b=map(getrgb,colors[n]); im=Image.new('RGB',(240,360)); pen=ImageDraw.Draw(im)
+    for j in range(360):
+        p=j/360; pen.line((0,j,240,j),tuple(round(x*(1-p)+y*p) for x,y in zip(a,b)))
+    pen=ImageDraw.Draw(im,'RGBA')
+    pen.ellipse((-90,215,204,509),fill=(240,255,255,15)); pen.ellipse((75,-104,364,185),fill=(240,255,255,11))
+    for i in range(2,-1,-1):
+        x,y=57+8*i,133-9*i
+        pen.rounded_rectangle([x,y,x+109,y+119],radius=12,fill=(*a,255),outline=(240,250,255,178),width=3)
+    pen.polygon([(100,171),(100,212),(132,192)],fill=(240,250,255,245))
+    for j in range(6):
+        for y in (146,232): pen.rounded_rectangle([68+16*j,y,76+16*j,y+6],radius=1,fill=(232,255,255,173))
+    buf=io.BytesIO(); im.save(buf,'JPEG',quality=85); return buf.getvalue()
+
+def art(vid,width):
+    k,v,s=serve_art(vid,width)
+    if s==404 and vid in REFS:
+        try: return 'tile',(tile(int(vid[:2],16)%8),'image/jpeg'),200
+        except (ValueError,ImportError): pass
+    return k,v,s
+
+class Server(H.Handler):
+    def handle(self):
+        try: H.BaseHTTPRequestHandler.handle(self)
+        except (ConnectionResetError,BrokenPipeError,TimeoutError,OSError): pass
+    def log_message(self,fmt,*args):
+        # Avoid logging search terms, image query strings and client identifiers.
+        pass
+    def _handle(self):
+        path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
+        m=re.fullmatch(r'(?:/emby)?/Items/([^/]+)/Images/Primary(?:/0)?(?:\.jpg)?',path,re.I)
+        key=path[8:] if path.startswith('/mh-art/') else (m.group(1) if m else '')
+        vid=H._emby_item_id_parts(key)[1]
+        if self.command in ('GET','HEAD') and (vid in CARDS or UID.fullmatch(vid)):
+            self._t0=time.time()
+            params=U.parse_qs(U.urlsplit(self.path).query)
+            if vid not in CARDS and vid not in REFS and m:
+                row=H._emby_vod_detail(vid)
+                if row: posters([row],'{BASE}')
+            width=H._to_int(H._first_ci(params,'maxWidth','width','w'),300)
+            kind,res,status=art(vid,width)
+            if status==200: self._send(res[0],res[1],max_age=0 if kind=='tile' else 86400)
+            else: self._send(b'','image/jpeg',status=status)
+            return
+        super()._handle()
+    def _send_json(self,data,status=200):
+        if isinstance(data,dict) and 'poster_hits' in data and 'vod_cache' in data:
+            data.update(REPORT); data['cover_queue']=len(BUSY)
+            data['tmdb_err']='lookup error' if data.get('tmdb_err') else ''
+        super()._send_json(data,status)
+
+def activate():
+    H.get_classes=classes
+    H._load_baked_posters=boot
+    H._douban_peek=peek
+    H._warm_posters_async=schedule
+    H._with_poster=posters
+    H._reposter=lambda rows,base: rows
+    H._fetch_image=image
+    H._emby_pic_tag=tag
+    H._emby_views=views
+    H._emby_image=emby
+    H.handle_vod=vod
+    H.Handler=Server
+    # Do not queue hundreds of unrelated images or metadata while a phone scrolls.
+    H._prefetch_next=lambda qs: None
+    H._emby_warm_covers=lambda rows: None
+    H._keep_warm_bg=lambda: None
+    H._warm_loop=lambda: None
+    H._get_tmdb_pool=lambda: TMDB
+
+TMDB=cf.ThreadPoolExecutor(4,thread_name_prefix='lookup')
+if __name__=='__main__':
+    activate()
+    H.main()
