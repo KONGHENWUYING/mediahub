@@ -2904,6 +2904,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             cfg.set("retry", "timeout", value=10)
             cfg.set("retry", "max_retries", value=2)
             cfg.set("pagination", "page_size", value=100)   # 每页 100 条：翻页请求少 4 倍，少踩超时
+            cfg.set("detail", "dav_inline", value=False)      # 详情不预解析直链（60 集要 60 次 webdav，Render 上要 40 秒）；播放走 /play
     except Exception:
         pass
 
