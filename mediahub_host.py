@@ -1987,7 +1987,8 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
             continue
         out.append(_emby_item(vod, _emby_looks_series(vod)))
     _emby_warm_covers(chunk)   # chunk 是原始 vod 字典（含 vod_pic）
-    if wd and not parent_id:
+    if wd and not parent_id and len(out) < 8:
+        # 只有 MediaHub 结果太少时才去查免扫4K 远端（它一次要 1–4 秒，搜索会被拖慢）
         r_items, r_total = _okemby_list("", 0, limit, wd)
         out.extend(r_items)
         total += r_total
