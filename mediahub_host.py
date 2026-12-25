@@ -2812,11 +2812,15 @@ def _keep_warm_bg() -> None:
             return
         _KEEPWARM_LAST = time.time()
     try:
-        tids = ["1", "2", "3"]
+        try:
+            n_cls = len(get_classes())
+        except Exception:
+            n_cls = 9
+        tids = [str(i) for i in range(1, n_cls + 1)]     # 全部 9 个分类都保续
         for k, ts in list(_HOT_CLASSES.items()):
             if (now - ts) < 3600 and k not in tids:
                 tids.append(k)
-        for tid in tids[:4]:
+        for tid in tids[:12]:
             qs = {"ac": ["videolist"], "t": [tid], "pg": ["1"]}
             hit = _VOD_CACHE.get(_vod_cache_key(qs))
             if hit and (now - hit[0]) < (_VOD_CACHE_TTL - 300):
