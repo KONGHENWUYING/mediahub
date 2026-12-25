@@ -994,7 +994,7 @@ def _with_poster(items: List[Any], base: str = "", fast: bool = False) -> List[A
             if lookup_title and base:
                 pending.append((it, lookup_title, year))
     if pending and not fast:
-        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=1.2, workers=10)
+        _douban_prefetch([(t, y) for (_it, t, y) in pending], budget=0.4, workers=4)
         for it, title, year in pending:
             durl = _douban_peek(title, year)
             if durl:
@@ -2611,7 +2611,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         try:
+            global _LAST_REQ_TS
             self._t0 = time.time()
+            _LAST_REQ_TS = self._t0
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -2786,8 +2788,12 @@ def _pick_default_spider() -> str:
 _WARM_STARTED = False
 
 
+_LAST_REQ_TS = 0.0     # 最近一次真实请求时间（预热只在闲时跑）
+
+
 def _warm_loop() -> None:
-    """后台预热：启动后把各分类前 2 页的列表和海报缓存都填好 —— 用户翻页时命中缓存，秒出。"""
+    """后台预热：启动后把各分类前 2 页的列表和海报缓存都填好 —— 用户翻页时命中缓存，秒出。
+    空闲才跑：最近 5 分钟有人访问就不预热，免得在 0.1 核 CPU 上跟用户请求抢资源。"""
     global _WARM_STARTED
     if _WARM_STARTED:
         return
@@ -2795,6 +2801,9 @@ def _warm_loop() -> None:
     time.sleep(4)
     while True:
         try:
+            if (time.time() - _LAST_REQ_TS) < 300:
+                time.sleep(60)
+                continue
             now = time.time()
             try:
                 n_classes = len(get_classes())
@@ -2818,7 +2827,7 @@ def _warm_loop() -> None:
             print("[host] 预热完成（%d 个分类 / %d 页）" % (n_classes, done))
         except Exception as exc:
             print("[host] 预热循环异常: %s" % exc)
-        time.sleep(420)
+        time.sleep(900)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
