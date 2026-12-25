@@ -1100,7 +1100,7 @@ def resolve_play(play_id: str, flag: str = "") -> str:
 
 
 _VOD_CACHE: Dict[str, Tuple[float, Any]] = {}
-_VOD_CACHE_TTL = 1800.0    # 列表缓存 30 分钟（上游在 Render 上一次要 3–6 秒，缓存越长越少等）
+_VOD_CACHE_TTL = 3600.0    # 列表缓存 60 分钟（上游在 Render 上一次要 3–6 秒，缓存越长越少等）
 _VOD_CACHE_LOCK = threading.Lock()
 
 
@@ -2816,16 +2816,21 @@ def _keep_warm_bg() -> None:
             n_cls = len(get_classes())
         except Exception:
             n_cls = 9
-        tids = [str(i) for i in range(1, n_cls + 1)]     # 全部 9 个分类都保续
-        for k, ts in list(_HOT_CLASSES.items()):
-            if (now - ts) < 3600 and k not in tids:
-                tids.append(k)
-        for tid in tids[:12]:
+        # 每次 ping 只续 2 个最旧/最缺的分类（0.1 核一次续 9 个会把机器拖死）
+        cand: List[Tuple[float, str]] = []
+        for i in range(1, n_cls + 1):
+            tid = str(i)
             qs = {"ac": ["videolist"], "t": [tid], "pg": ["1"]}
             hit = _VOD_CACHE.get(_vod_cache_key(qs))
-            if hit and (now - hit[0]) < (_VOD_CACHE_TTL - 300):
+            age = (now - hit[0]) if hit else 1e9
+            if age < (_VOD_CACHE_TTL - 600):
                 continue                  # 还新鲜
+            cand.append((age, tid))
+        cand.sort(reverse=True)
+        for _age, tid in cand[:2]:
+            qs = {"ac": ["videolist"], "t": [tid], "pg": ["1"]}
             _warm_one(qs)
+            time.sleep(1.5)
     except Exception as exc:
         print("[host] keep-warm 失败: %s" % exc)
 
