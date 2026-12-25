@@ -122,6 +122,16 @@ def _first(qs: Dict[str, List[str]], *keys: str, default: str = "") -> str:
     return default
 
 
+def _first_ci(qs: Dict[str, List[str]], *keys: str, default: str = "") -> str:
+    """大小写不敏感的参数读取（Emby 客户端有的发 searchTerm，有的发 SearchTerm）。"""
+    low = {str(k).lower(): v for k, v in (qs or {}).items()}
+    for key in keys:
+        values = low.get(key.lower())
+        if values and values[0] != "":
+            return values[0]
+    return default
+
+
 def _to_int(value: Any, default: int = 1) -> int:
     try:
         return int(str(value).strip())
@@ -2006,7 +2016,8 @@ def _emby_route_prefix(path: str) -> bool:
     for p in ("/System", "/Users", "/Items", "/Videos", "/Shows", "/Sessions",
               "/DisplayPreferences", "/Devices", "/emby", "/PlaybackInfo", "/UserViews",
               "/Library", "/Branding", "/Notifications", "/SyncPlay", "/Genres", "/Persons",
-              "/Studios", "/Artists", "/Trailers", "/Localization", "/LiveTv", "/Playlists"):
+              "/Studios", "/Artists", "/Trailers", "/Localization", "/LiveTv", "/Playlists",
+              "/Search"):
         if path == p or path.startswith(p + "/") or path.startswith(p + "."):
             return True
     return False
@@ -2053,7 +2064,7 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
             limit = _to_int(_first(qs, "Limit", default="50"), 50)
             if limit <= 0:
                 limit = 50
-            wd = _first(qs, "SearchTerm", default="")
+            wd = _first_ci(qs, "SearchTerm", "searchTerm", "Query", default="")
             extra: Dict[str, str] = {}
             for k in ("IncludeItemTypes", "ExcludeItemTypes", "SortBy", "SortOrder", "Genres",
                       "IsMovie", "IsSeries", "Filters", "CollapseBoxSetItems", "IsPlayed"):
@@ -2085,9 +2096,39 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
             return ("json", {"Played": True}, 200)
 
     # ---- 批量 items ----
+    # ---- 搜索提示（Jellyfin 风格：/Search/Hints、/Users/{uid}/SearchHints）----
+    if p == "/Search/Hints" or (parts and parts[-1] == "SearchHints"):
+        wd = _first_ci(qs, "SearchTerm", "searchTerm", "Query", default="")
+        limit = _to_int(_first_ci(qs, "Limit", "limit", default="20"), 20)
+        if limit <= 0:
+            limit = 20
+        items, total = (_emby_list_items("", 0, limit, wd, base, None) if wd else ([], 0))
+        hints = [{
+            "ItemId": it.get("Id"), "Name": it.get("Name"), "Type": it.get("Type"),
+            "MediaType": "Video", "ProductionYear": it.get("ProductionYear"),
+            "ImageTag": (it.get("ImageTags") or {}).get("Primary"),
+            "ServerId": _EMBY_SID, "MatchedTerm": wd,
+        } for it in items]
+        return ("json", {"SearchHints": hints, "TotalRecordCount": total, "StartIndex": 0}, 200)
+
     if parts and parts[0] == "Items":
         if len(parts) == 1:
-            return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+            parent = _first_ci(qs, "ParentId", "parentId", default="")
+            start = _to_int(_first_ci(qs, "StartIndex", "startIndex", default="0"), 0)
+            limit = _to_int(_first_ci(qs, "Limit", "limit", default="50"), 50)
+            if limit <= 0:
+                limit = 50
+            wd = _first_ci(qs, "SearchTerm", "searchTerm", "Query", default="")
+            extra: Dict[str, str] = {}
+            for k in ("IncludeItemTypes", "ExcludeItemTypes", "SortBy", "SortOrder", "Genres",
+                      "IsMovie", "IsSeries", "Filters", "CollapseBoxSetItems", "IsPlayed"):
+                v = _first_ci(qs, k)
+                if v:
+                    extra[k] = v
+            if not parent and not wd:
+                return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+            items, total = _emby_list_items(parent, start, limit, wd, base, extra)
+            return ("json", {"Items": items, "TotalRecordCount": total, "StartIndex": start}, 200)
         iid = parts[1]
         rest = "/".join(parts[2:])
         if rest == "PlaybackInfo":
