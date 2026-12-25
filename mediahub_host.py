@@ -1201,7 +1201,8 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     with _VOD_CACHE_LOCK:
         hit = _VOD_CACHE.get(key)
     if hit:
-        if (now - hit[0]) >= _VOD_CACHE_TTL:
+        _ttl = 3600.0 if (_first(qs, "ids", "id") or "") else _VOD_CACHE_TTL   # 详情缓存 1 小时
+        if (now - hit[0]) >= _ttl:
             _spawn_refresh(qs, key)          # 过期：先回旧数据，后台刷新（stale-while-revalidate）
         _prefetch_next(qs)                   # 顺手把后两页也备好（无限下滑）
         data = copy.deepcopy(hit[1])
@@ -2466,6 +2467,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        try:
+            self.send_header("X-Host-Ms", str(int((time.time() - getattr(self, "_t0", time.time())) * 1000)))
+        except Exception:
+            pass
         if max_age > 0:
             self.send_header("Cache-Control", "public, max-age=%d" % int(max_age))
         else:
@@ -2606,6 +2611,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         try:
+            self._t0 = time.time()
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -2721,6 +2727,7 @@ class Handler(BaseHTTPRequestHandler):
                     "poster_cache": len(_DOUBAN_CACHE), "poster_hits": hits,
                     "douban_throttled": _DOUBAN_THROTTLED,
                     "img_cache": _img_n,
+                    "vod_cache": len(_VOD_CACHE),
                 })
                 return
             if path == "/poster_debug":
