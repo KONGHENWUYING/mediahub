@@ -12,5 +12,5 @@ jobs:
     steps:
       - name: Ping MediaHub Render service
         run: |
-          curl -sS -m 40 -o /dev/null -w "health: %{http_code}\n" "https://mediahub-qq0j.onrender.com/health" || true
-          curl -sS -m 60 -o /dev/null -w "list: %{http_code}\n" "https://mediahub-qq0j.onrender.com/api.php/provide/vod/?ac=list" || true
+          curl -sS -m 40 -o /dev/null -w "health: %{http_code}\n" "https://mediahub-sg-9jyy.onrender.com/health" || true
+          curl -sS -m 60 -o /dev/null -w "list: %{http_code}\n" "https://mediahub-sg-9jyy.onrender.com/api.php/provide/vod/?ac=list&t=1&pg=1" || true
