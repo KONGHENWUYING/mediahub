@@ -1100,7 +1100,7 @@ def resolve_play(play_id: str, flag: str = "") -> str:
 
 
 _VOD_CACHE: Dict[str, Tuple[float, Any]] = {}
-_VOD_CACHE_TTL = 600.0
+_VOD_CACHE_TTL = 1800.0    # 列表缓存 30 分钟（上游在 Render 上一次要 3–6 秒，缓存越长越少等）
 _VOD_CACHE_LOCK = threading.Lock()
 
 
@@ -1201,7 +1201,7 @@ def handle_vod(qs: Dict[str, List[str]], base_url: str = "") -> Dict[str, Any]:
     with _VOD_CACHE_LOCK:
         hit = _VOD_CACHE.get(key)
     if hit:
-        _ttl = 3600.0 if (_first(qs, "ids", "id") or "") else _VOD_CACHE_TTL   # 详情缓存 1 小时
+        _ttl = 21600.0 if (_first(qs, "ids", "id") or "") else _VOD_CACHE_TTL   # 详情缓存 6 小时
         if (now - hit[0]) >= _ttl:
             _spawn_refresh(qs, key)          # 过期：先回旧数据，后台刷新（stale-while-revalidate）
         _prefetch_next(qs)                   # 顺手把后两页也备好（无限下滑）
@@ -2810,7 +2810,7 @@ def _warm_loop() -> None:
             except Exception:
                 n_classes = 0
             done = 0
-            for idx in range(1, n_classes + 1):
+            for idx in range(1, min(n_classes, 3) + 1):   # 只默认预热前 3 个分类（其余按需，0.1 核撑不住）
                 tid = str(idx)
                 visited = (now - _HOT_CLASSES.get(tid, 0)) < 1800
                 limit = min(24, max(2, _DEEPEST_PAGE.get(tid, 0) + 4)) if visited else 1
