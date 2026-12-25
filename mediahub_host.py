@@ -2613,10 +2613,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             global _LAST_REQ_TS
             self._t0 = time.time()
-            _LAST_REQ_TS = self._t0
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            if path not in ("/health", "/ping"):
+                _LAST_REQ_TS = self._t0
 
             if _emby_route_prefix(path):
                 _host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
@@ -2730,7 +2731,12 @@ class Handler(BaseHTTPRequestHandler):
                     "douban_throttled": _DOUBAN_THROTTLED,
                     "img_cache": _img_n,
                     "vod_cache": len(_VOD_CACHE),
+                    "keepwarm": int(_KEEPWARM_LAST),
                 })
+                try:
+                    threading.Thread(target=_keep_warm_bg, daemon=True).start()
+                except Exception:
+                    pass
                 return
             if path == "/poster_debug":
                 title = _first(qs, "t", "title", default="繁花")
@@ -2786,6 +2792,38 @@ def _pick_default_spider() -> str:
 
 
 _WARM_STARTED = False
+
+
+_KEEPWARM_LAST = 0.0
+_KEEPWARM_LOCK = threading.Lock()
+
+
+def _keep_warm_bg() -> None:
+    """UptimeRobot 每 5 分钟 ping /health → 顺手把快过期的分类列表在后台续上（只在没人访问时做）。
+    这样用户来的每一刻缓存都是热的。"""
+    global _KEEPWARM_LAST
+    now = time.time()
+    if (now - _KEEPWARM_LAST) < 120:
+        return
+    if (now - _LAST_REQ_TS) < 30:        # 刚有人在用 → 别抢 CPU
+        return
+    with _KEEPWARM_LOCK:
+        if (time.time() - _KEEPWARM_LAST) < 120:
+            return
+        _KEEPWARM_LAST = time.time()
+    try:
+        tids = ["1", "2", "3"]
+        for k, ts in list(_HOT_CLASSES.items()):
+            if (now - ts) < 3600 and k not in tids:
+                tids.append(k)
+        for tid in tids[:4]:
+            qs = {"ac": ["videolist"], "t": [tid], "pg": ["1"]}
+            hit = _VOD_CACHE.get(_vod_cache_key(qs))
+            if hit and (now - hit[0]) < (_VOD_CACHE_TTL - 300):
+                continue                  # 还新鲜
+            _warm_one(qs)
+    except Exception as exc:
+        print("[host] keep-warm 失败: %s" % exc)
 
 
 _LAST_REQ_TS = 0.0     # 最近一次真实请求时间（预热只在闲时跑）
