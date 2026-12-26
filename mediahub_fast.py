@@ -469,14 +469,21 @@ class Server(H.Handler):
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
         if path=='/play':
             _pq=U.parse_qs(U.urlsplit(self.path).query)
-            if _pq.get('d'):
+            # Default: 302 straight to the 123-CDN link (fast, no Render proxy).
+            # &s=1 keeps the old streamed-proxy mode as a fallback.
+            if not _pq.get('s'):
                 try: _up=_resolve_play((_pq.get('e') or [''])[0],(_pq.get('f') or [''])[0])
                 except Exception: _up=''
                 if _up.startswith('http'):
-                    with LOCK: REPORT['play_redirect']=REPORT.get('play_redirect',0)+1
+                    with LOCK:
+                        REPORT['play_redirect']=REPORT.get('play_redirect',0)+1
+                        _r=REPORT.setdefault('recent',[])
+                        _r.append('PLAY 302 -> %s' % _up.split('?')[0][-34:])
+                        del _r[:-14]
                     self.send_response(302)
                     self.send_header('Location',_up)
                     self.send_header('Content-Length','0')
+                    self.send_header('Access-Control-Allow-Origin','*')
                     self.send_header('Cache-Control','no-store')
                     self.end_headers()
                     return
