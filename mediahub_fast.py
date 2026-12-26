@@ -122,6 +122,7 @@ def read_baked():
     for k,u in data.items():
         if clean(u): remember(k,u)
     REPORT['baked_posters']=len(GOOD)
+    REPORT['dav_links']=len(DAV)
     return len(GOOD)
 
 # Preload only non-personal, read-only category metadata, never URLs for playback.
@@ -190,9 +191,11 @@ def warm_details():
             for vid in list(SNAP_VIDS):
                 now=time.time()
                 with LOCK: hit=DET.get(vid)
-                if hit and now-hit[0]<DET_TTL: continue
-                fetch_det(vid)
-                time.sleep(0.3)
+                if not (hit and now-hit[0]<DET_TTL):
+                    fetch_det(vid)
+                    time.sleep(0.3)
+                _dav_trickle(vid)
+                time.sleep(0.35)
         except Exception as exc:
             print('[mh] warm detail',type(exc).__name__)
         time.sleep(1800)
@@ -217,6 +220,110 @@ DET_POOL = cf.ThreadPoolExecutor(4, thread_name_prefix='det')
 FILL_POOL = cf.ThreadPoolExecutor(2, thread_name_prefix='detfill')
 DET_TTL = 6 * 3600
 ORIG_RESOLVE = None
+
+DAV = {}          # play id (rid|b64) -> (ts, webdav direct url)
+DAV_POOL = cf.ThreadPoolExecutor(6, thread_name_prefix='dav')
+
+def resolve_dav(e):
+    """play id -> stable webdav direct URL (same shape Emby playback already uses)."""
+    e = str(e or '')
+    if not e or '|' not in e:
+        return ''
+    now = time.time()
+    with LOCK:
+        hit = DAV.get(e)
+        if hit and now - hit[0] < DET_TTL:
+            return hit[1]
+    try:
+        r = H.SPIDER.playerContent('MediaHub', e)
+        u = str((r or {}).get('url') or '') if isinstance(r, dict) else ''
+        if u.startswith('http') and u != e:
+            with LOCK:
+                DAV[e] = (time.time(), u)
+                if len(DAV) > 12000:
+                    for old in list(DAV)[:1500]:
+                        DAV.pop(old, None)
+            return u
+    except Exception:
+        pass
+    return ''
+
+_PURL_RE = re.compile(r'(?:\{BASE\}|https?://[^?#]+)/play(?:\.[a-z0-9]+)?\?[^#$]+')
+
+def _play_urls_of(text):
+    for m in _PURL_RE.finditer(str(text or '')):
+        u = m.group(0).replace('{BASE}', '')
+        e = (U.parse_qs(U.urlsplit(u).query).get('e') or [''])[0]
+        if e:
+            yield U.unquote(e)
+
+def davize(items, budget=1.5, cap=40):
+    """Rewrite /play proxy links into direct webdav links so the phone player
+    only has to follow the webdav->CDN hop (the path Emby playback already uses).
+    Only the first `cap` play-ids are resolved (list stays fast); the rest keep
+    the /play 302 fallback and get filled in the background."""
+    es, seen = [], set()
+    for it in items:
+        if isinstance(it, dict):
+            for e in _play_urls_of(it.get('vod_play_url')):
+                if e not in seen:
+                    seen.add(e); es.append(e)
+                if len(es) >= cap:
+                    break
+            if len(es) >= cap:
+                break
+    if not es:
+        return
+    futs = []
+    for e in es:
+        with LOCK:
+            h = DAV.get(e)
+            if h and time.time() - h[0] < DET_TTL:
+                continue
+        try:
+            futs.append(DAV_POOL.submit(resolve_dav, e))
+        except RuntimeError:
+            break
+    try:
+        cf.wait(futs, timeout=budget)
+    except Exception:
+        pass
+    for e in es:
+        with LOCK:
+            h = DAV.get(e)
+        if not (h and time.time() - h[0] < DET_TTL):
+            try:
+                FILL_POOL.submit(resolve_dav, e)
+            except RuntimeError:
+                pass
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        def repl(m):
+            u = m.group(0).replace('{BASE}', '')
+            e = U.unquote((U.parse_qs(U.urlsplit(u).query).get('e') or [''])[0])
+            with LOCK:
+                h = DAV.get(e)
+            return h[1] if h else m.group(0)
+        it['vod_play_url'] = _PURL_RE.sub(repl, str(it.get('vod_play_url') or ''))
+    return items
+
+def _dav_trickle(vid):
+    with LOCK:
+        row = DET.get(vid)
+    if not row:
+        return
+    # 后台只预热第 1 集（用户最常点的），避免把 DAV API 灌爆
+    for e in _play_urls_of(row[2]):
+        with LOCK:
+            if DAV.get(e):
+                continue
+        try:
+            FILL_POOL.submit(resolve_dav, e)
+        except RuntimeError:
+            break
+        break
+
 
 def _first(qs, *keys):
     return H._first(qs, *keys)
@@ -365,9 +472,12 @@ def vod(qs,base_url=''):
     if not result.get('list'):
         with H._VOD_CACHE_LOCK:
             if not H._VOD_CACHE.get(k,(0,{}))[1].get('list'): H._VOD_CACHE.pop(k,None)
-    elif _is_detail_list(qs):
-        try: enrich(result['list'])
-        except Exception as exc: print('[mh] enrich',type(exc).__name__)
+    elif _is_detail_list(qs) or H._first(qs,'ids','id'):
+        try:
+            enrich(result['list'])
+            davize(result['list'])
+        except Exception as exc:
+            print('[mh] davize',type(exc).__name__)
     return result
 
 def pending(vid): return str(int(time.time()/300)) if not BY_ID.get(vid) else BY_ID[vid]
