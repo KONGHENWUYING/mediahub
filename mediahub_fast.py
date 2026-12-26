@@ -516,11 +516,28 @@ class Server(H.Handler):
 
 ORIG_STREAM=None
 
+class _CountWriter:
+    def __init__(self,w): self.w=w; self.n=0
+    def write(self,b):
+        r=self.w.write(b); self.n+=len(b); return r
+    def flush(self): return self.w.flush()
+    def __getattr__(self,k): return getattr(self.w,k)
+
 def _stream_spy(self,upstream_url,play_id):
-    with LOCK: REPORT['play_open']=REPORT.get('play_open',0)+1
+    cw=_CountWriter(self.wfile); self.wfile=cw
+    rng=(self.headers.get('Range') or '')[:24]
+    ua=(self.headers.get('User-Agent') or '')[:22]
+    with LOCK:
+        REPORT['play_open']=REPORT.get('play_open',0)+1
     try: ORIG_STREAM(self,upstream_url,play_id)
     finally:
-        with LOCK: REPORT['play_done']=REPORT.get('play_done',0)+1
+        self.wfile=cw.w
+        with LOCK:
+            REPORT['play_done']=REPORT.get('play_done',0)+1
+            REPORT['play_bytes']=REPORT.get('play_bytes',0)+cw.n
+            _r=REPORT.setdefault('recent',[])
+            _r.append('PLAY end bytes=%d range=%s ua=%s' % (cw.n,rng,ua))
+            del _r[:-14]
 
 def activate():
     global ORIG_RESOLVE,ORIG_STREAM
