@@ -293,9 +293,11 @@ class Server(H.Handler):
         return data
     def _handle(self):
         self._body_cache=None
+        raw_body=b''; ct=''
         if self.command=='POST':
-            body=self._read_body()
-            text=body[:400].decode('utf-8','ignore').strip()
+            raw_body=self._read_body()
+            ct=str(self.headers.get('Content-Type') or '')
+            text=raw_body[:400].decode('utf-8','ignore').strip()
             # Some TVBox forks send CMS params as an x-www-form-urlencoded body.
             parts=text.split('&')
             keys={p.split('=',1)[0] for p in parts if '=' in p}
@@ -304,6 +306,16 @@ class Server(H.Handler):
                     and keys & {'ac','ids','id','wd','t','pg','page','keyword'}):
                 sep='' if self.path.endswith(('?','&')) else ('&' if '?' in self.path else '?')
                 self.path=self.path+sep+text
+            elif text.startswith('{') and len(raw_body)<16384:
+                # ...or as a JSON body: {"ac":"detail","ids":"..."}
+                try:
+                    obj=json.loads(raw_body.decode('utf-8','ignore'))
+                    if isinstance(obj,dict) and set(map(str,obj)) & {'ac','ids','id','wd','t','pg','page','keyword'}:
+                        add=U.urlencode({str(k):str(v) for k,v in obj.items() if isinstance(v,(str,int,float))})
+                        sep='' if self.path.endswith(('?','&')) else ('&' if '?' in self.path else '?')
+                        self.path=self.path+sep+add
+                except (ValueError,TypeError):
+                    pass
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
         if path=='/api.php/provide/vod':
             _p=U.parse_qs(U.urlsplit(self.path).query)
@@ -311,6 +323,12 @@ class Server(H.Handler):
                 REPORT['cms_reqs']=REPORT.get('cms_reqs',0)+1
                 if _p.get('ids') or _p.get('id'): REPORT['cms_detail']=REPORT.get('cms_detail',0)+1
                 if self.command=='POST': REPORT['cms_post']=REPORT.get('cms_post',0)+1
+                seen=REPORT.setdefault('recent',[])
+                seen.append('%s %s ac=%s t=%s pg=%s%s%s body=%d %s' % (
+                    self.command,path[-22:],(_p.get('ac') or [''])[0],(_p.get('t') or [''])[0],
+                    (_p.get('pg') or [''])[0],' ids' if (_p.get('ids') or _p.get('id')) else '',
+                    ' wd' if _p.get('wd') else '',len(raw_body),ct[:24].split(';')[0]))
+                del seen[:-14]
         m=re.fullmatch(r'(?:/emby)?/Items/([^/]+)/Images/Primary(?:/0)?(?:\.jpg)?',path,re.I)
         key=path[8:] if path.startswith('/mh-art/') else (m.group(1) if m else '')
         vid=H._emby_item_id_parts(key)[1]
