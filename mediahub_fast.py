@@ -1,4 +1,5 @@
 """MediaHub overlay. Load this entry point instead of the original host; no changes to remote libraries."""
+import base64
 import concurrent.futures as cf
 import io, json, os, re, sys, threading, time, urllib.parse as U
 from pathlib import Path
@@ -263,6 +264,28 @@ def _is_detail_list(qs):
         return False
     return bool(H._first(qs, 't', 'tid', 'type') or H._first(qs, 'pg', 'page'))
 
+EXTRE = re.compile(r'\.(mp4|mkv|avi|mov|flv|ts|m2ts|wmv|webm|rmvb|iso|mpg|mpeg)\Z', re.I)
+
+def _ext_of(enc):
+    """Films URL: many TVBox forks sniff a "web page" when the URL has no media
+    extension; give /play a real suffix like /play.mkv so it goes to the player."""
+    try:
+        e = U.unquote(str(enc or ''))
+        if '|' in e:
+            b = e.split('|', 1)[1]
+            b += '=' * (-len(b) % 4)
+            nm = base64.urlsafe_b64decode(b).decode('utf-8', 'ignore')
+            m = EXTRE.search(nm)
+            if m:
+                return m.group(1).lower()
+    except Exception:
+        pass
+    return 'mp4'
+
+def add_ext(urlstr):
+    return re.sub(r'/play\?d=1&e=([^&#]+)',
+                  lambda m: '/play.%s?d=1&e=%s' % (_ext_of(m.group(1)), m.group(1)), urlstr)
+
 def enrich(items, budget=2.2):
     miss = []
     for it in items:
@@ -300,11 +323,11 @@ def enrich(items, budget=2.2):
         with LOCK:
             hit = DET.get(vid)
         if hit:
-            it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2].replace('/play?e=', '/play?d=1&e=')
+            it['vod_play_from'], it['vod_play_url'] = hit[1], add_ext(hit[2].replace('/play?e=', '/play?d=1&e='))
         elif UID.fullmatch(vid):
             # 详情还没补上：先给一个可直接起播的入口（/play?e=<vid> 会自动解析第一集）
             it['vod_play_from'] = 'MediaHub'
-            it['vod_play_url'] = '▶ 播放${BASE}/play?d=1&e=' + vid + '&f=MediaHub'
+            it['vod_play_url'] = '▶ 播放${BASE}/play.mp4?d=1&e=' + vid + '&f=MediaHub'
             try:
                 FILL_POOL.submit(fetch_det, vid)
             except RuntimeError:
@@ -467,6 +490,10 @@ class Server(H.Handler):
                 except (ValueError,TypeError):
                     pass
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
+        if path.startswith('/play.'):
+            _q=U.urlsplit(self.path).query
+            self.path='/play'+('?'+_q if _q else '')
+            path='/play'
         if path=='/play':
             _pq=U.parse_qs(U.urlsplit(self.path).query)
             # Default: 302 straight to the 123-CDN link (fast, no Render proxy).
