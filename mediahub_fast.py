@@ -23,6 +23,23 @@ ORIG_IMG, ORIG_EMBY, ORIG_VIEWS = H._fetch_image, H._emby_image, H._emby_views
 ORIG_CLS, ORIG_LOOKUP = H.get_classes, H._douban_lookup
 ORIG_HANDLE = H.handle_vod
 
+# 递归防护：fetch_det 必须读「原始 detail」里的真实剧集表，
+# 不能走 vod()（它会 enrich 把还没进缓存的条目改写成「▶ 播放」占位入口，
+# 于是 fetch_det 缓存到 DET 的永远是占位串 → /play 找不到真实地址 → 502 no play url）。
+_TLS = threading.local()
+
+def raw_vod(qs):
+    prev = getattr(_TLS, 'raw', False)
+    _TLS.raw = True
+    try:
+        return ORIG_HANDLE(qs, '{BASE}')
+    finally:
+        _TLS.raw = prev
+
+def _is_ph(pu):
+    s = str(pu or '').strip()
+    return (not s) or s.startswith('▶ 播放$')
+
 def clean(u):
     return u if isinstance(u,str) and len(u)<300 and IMG.fullmatch(u) and '..' not in u else ''
 
@@ -203,6 +220,7 @@ def warm_details():
 def boot():
     global _WARM_ON
     n=read_baked()
+    seed_dav_cache()
     if SNAP.is_file():
         try: install_snapshot(json.loads(SNAP.read_text('utf-8')))
         except Exception as e: print('[mh] invalid snapshot; use live lists',type(e).__name__)
@@ -224,6 +242,19 @@ ORIG_RESOLVE = None
 DAV = {}          # play id (rid|b64) -> (ts, webdav direct url)
 DAV_POOL = cf.ThreadPoolExecutor(6, thread_name_prefix='dav')
 
+def seed_dav_cache():
+    """Load the shipped mediahub_dav_cache.json into the spider's in-memory cache
+    so /play and list DAV lookups are instant (no DAV API calls from Render)."""
+    try:
+        H.SPIDER._mh_dav_disk_sync()
+    except Exception as exc:
+        print('[mh] dav disk cache load failed:', type(exc).__name__)
+    with LOCK:
+        for pid, url in list(getattr(H.SPIDER, '_DAV_CACHE', {}).items()):
+            if url:
+                DAV.setdefault(pid, (time.time(), url))
+    print('[mh] dav cache seeded:', len(getattr(H.SPIDER, '_DAV_CACHE', {})))
+
 def resolve_dav(e):
     """play id -> stable webdav direct URL (same shape Emby playback already uses)."""
     e = str(e or '')
@@ -235,6 +266,14 @@ def resolve_dav(e):
         if hit and now - hit[0] < DET_TTL:
             return hit[1]
     try:
+        c = H.SPIDER._DAV_CACHE.get(e)
+        if c and c.startswith('http'):
+            with LOCK:
+                DAV[e] = (time.time(), c)
+            return c
+    except Exception:
+        pass
+    try:
         r = H.SPIDER.playerContent('MediaHub', e)
         u = str((r or {}).get('url') or '') if isinstance(r, dict) else ''
         if u.startswith('http') and u != e:
@@ -243,6 +282,11 @@ def resolve_dav(e):
                 if len(DAV) > 12000:
                     for old in list(DAV)[:1500]:
                         DAV.pop(old, None)
+            try:
+                H.SPIDER._DAV_CACHE[e] = u
+                H.SPIDER._dav_disk_save()
+            except Exception:
+                pass
             return u
     except Exception:
         pass
@@ -342,13 +386,13 @@ def fetch_det(vid):
             return None
         DET_BUSY.add(vid)
     try:
-        d = vod({'ac': ['detail'], 'ids': [vid]}, '{BASE}')
+        d = raw_vod({'ac': ['detail'], 'ids': [vid]})
         lst = d.get('list') or []
         if lst:
             v = lst[0]
             pf = str(v.get('vod_play_from') or '')
             pu = str(v.get('vod_play_url') or '')
-            if pu:
+            if pu and not _is_ph(pu):
                 with LOCK:
                     DET[vid] = (time.time(), pf, pu)
                     if len(DET) > 6000:
@@ -399,8 +443,19 @@ def enrich(items, budget=2.2):
         if not isinstance(it, dict):
             continue
         vid = str(it.get('vod_id') or '')
+        cur = it.get('vod_play_url')
+        if not _is_ph(cur):
+            # 这条详情自带真实剧集表：记进 DET，后面列表请求直接复用
+            if UID.fullmatch(vid):
+                with LOCK:
+                    if vid not in DET:
+                        DET[vid] = (time.time(), str(it.get('vod_play_from') or ''), str(cur))
+            continue
         with LOCK:
             hit = DET.get(vid)
+            if hit and _is_ph(hit[2]):
+                DET.pop(vid, None)
+                hit = None
         if hit and (time.time() - hit[0]) < DET_TTL:
             it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2]
         else:
@@ -431,7 +486,7 @@ def enrich(items, budget=2.2):
             hit = DET.get(vid)
         if hit:
             it['vod_play_from'], it['vod_play_url'] = hit[1], add_ext(hit[2].replace('/play?e=', '/play?d=1&e='))
-        elif UID.fullmatch(vid):
+        elif UID.fullmatch(vid) and _is_ph(it.get('vod_play_url')):
             # 详情还没补上：先给一个可直接起播的入口（/play?e=<vid> 会自动解析第一集）
             it['vod_play_from'] = 'MediaHub'
             it['vod_play_url'] = '▶ 播放${BASE}/play.mp4?d=1&e=' + vid + '&f=MediaHub'
@@ -446,11 +501,21 @@ def _resolve_play(play_id, flag=''):
     if '|' in pid:
         return ORIG_RESOLVE(pid, flag)
     # 裸资源 id（列表里的 "▶ 播放" 入口）：取该片第一集再走原逻辑
-    d = vod({'ac': ['detail'], 'ids': [pid]}, '{BASE}')
-    lst = d.get('list') or []
-    if not lst:
-        return ''
-    pu = str(lst[0].get('vod_play_url') or '')
+    with LOCK:
+        hit = DET.get(pid)
+    if hit and not _is_ph(hit[2]) and (time.time() - hit[0]) < DET_TTL:
+        row = {'vod_play_from': hit[1], 'vod_play_url': hit[2]}
+    else:
+        d = raw_vod({'ac': ['detail'], 'ids': [pid]})
+        lst = d.get('list') or []
+        if not lst:
+            return ''
+        row = lst[0]
+    pu = str(row.get('vod_play_url') or '')
+    if not _is_ph(pu):
+        with LOCK:
+            if pid not in DET:
+                DET[pid] = (time.time(), str(row.get('vod_play_from') or ''), pu)
     first = pu.split('$$$')[0].split('#')[0]
     if '$' in first:
         url = first.split('$', 1)[1]
@@ -467,6 +532,8 @@ def _resolve_play(play_id, flag=''):
 
 def vod(qs,base_url=''):
     # Every caller sees the correct origin; pre-warmed data always uses {BASE}.
+    if getattr(_TLS,'raw',False):
+        return ORIG_HANDLE(qs,'{BASE}')
     k=H._vod_cache_key(qs)
     result=ORIG_HANDLE(qs,'{BASE}')
     if not result.get('list'):
