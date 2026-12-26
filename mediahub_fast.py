@@ -467,6 +467,15 @@ class Server(H.Handler):
                 except (ValueError,TypeError):
                     pass
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
+        if path=='/play':
+            _pq=U.parse_qs(U.urlsplit(self.path).query)
+            _e=(_pq.get('e') or [''])[0]
+            with LOCK:
+                REPORT['play_reqs']=REPORT.get('play_reqs',0)+1
+                REPORT['play_last']=time.strftime('%H:%M:%S')
+                _r=REPORT.setdefault('recent',[])
+                _r.append('PLAY e_len=%d pipe=%s f=%s' % (len(_e),'|' in _e,(_pq.get('f') or [''])[0][:6]))
+                del _r[:-14]
         if path=='/api.php/provide/vod':
             _p=U.parse_qs(U.urlsplit(self.path).query)
             with LOCK:
@@ -495,13 +504,28 @@ class Server(H.Handler):
             return
         super()._handle()
     def _send_json(self,data,status=200):
+        if status>=400:
+            with LOCK:
+                _err=REPORT.setdefault('errors',[])
+                _err.append('%s %s %s' % (status,U.urlsplit(self.path).path[-16:],str((data or {}).get('msg',''))[:70]))
+                del _err[:-5]
         if isinstance(data,dict) and 'poster_hits' in data and 'vod_cache' in data:
             data.update(REPORT); data['cover_queue']=len(BUSY)
             data['tmdb_err']='lookup error' if data.get('tmdb_err') else ''
         super()._send_json(data,status)
 
+ORIG_STREAM=None
+
+def _stream_spy(self,upstream_url,play_id):
+    with LOCK: REPORT['play_open']=REPORT.get('play_open',0)+1
+    try: ORIG_STREAM(self,upstream_url,play_id)
+    finally:
+        with LOCK: REPORT['play_done']=REPORT.get('play_done',0)+1
+
 def activate():
-    global ORIG_RESOLVE
+    global ORIG_RESOLVE,ORIG_STREAM
+    ORIG_STREAM=H.Handler._stream_proxy
+    H.Handler._stream_proxy=_stream_spy
     ORIG_RESOLVE=H.resolve_play
     H.resolve_play=_resolve_play
     H.get_classes=classes
