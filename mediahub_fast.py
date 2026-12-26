@@ -160,6 +160,7 @@ def install_snapshot(doc,source='file'):
                     item=d.copy()
                     if ac in ('list','class') or not t: item['class']=H.public_classes()
                     H._VOD_CACHE[key]=(ts,item)
+    SNAP_VIDS[:]=list(dict.fromkeys(r['vod_id'] for d in loaded.values() for r in d['list']))
     REPORT.update(snapshot_time=ts,snapshot_classes=len(loaded),snapshot_rows=count,
                   snapshot_posters=mapped,snapshot_source=source)
     print('[mh] snapshot',source,count,mapped,flush=True)
@@ -178,7 +179,25 @@ def pull(url):
         except Exception as e: print('[mh] snapshot fallback',type(e).__name__)
         time.sleep(3600)
 
+SNAP_VIDS=[]
+_WARM_ON=False
+
+def warm_details():
+    time.sleep(15)
+    while True:
+        try:
+            for vid in list(SNAP_VIDS):
+                now=time.time()
+                with LOCK: hit=DET.get(vid)
+                if hit and now-hit[0]<DET_TTL: continue
+                fetch_det(vid)
+                time.sleep(0.3)
+        except Exception as exc:
+            print('[mh] warm detail',type(exc).__name__)
+        time.sleep(1800)
+
 def boot():
+    global _WARM_ON
     n=read_baked()
     if SNAP.is_file():
         try: install_snapshot(json.loads(SNAP.read_text('utf-8')))
@@ -186,7 +205,135 @@ def boot():
     url=os.getenv('MH_SNAPSHOT_URL','').strip()
     if re.fullmatch(r'https://[a-zA-Z0-9-]+\.(?:github\.io|pages\.dev)/[a-zA-Z0-9_/-]*snapshots\.json',url):
         threading.Thread(target=pull,args=(url,),daemon=True).start()
+    if not _WARM_ON:
+        _WARM_ON=True
+        threading.Thread(target=warm_details,daemon=True).start()
     return n
+
+DET = {}          # vid -> (ts, vod_play_from, vod_play_url)
+DET_BUSY = set()
+DET_POOL = cf.ThreadPoolExecutor(4, thread_name_prefix='det')
+FILL_POOL = cf.ThreadPoolExecutor(2, thread_name_prefix='detfill')
+DET_TTL = 6 * 3600
+ORIG_RESOLVE = None
+
+def _first(qs, *keys):
+    return H._first(qs, *keys)
+
+def fetch_det(vid):
+    """Fetch one vod's episode list (cached). Safe to call from any thread."""
+    vid = str(vid or '')
+    if not UID.fullmatch(vid):
+        return None
+    now = time.time()
+    with LOCK:
+        hit = DET.get(vid)
+        if hit and now - hit[0] < DET_TTL:
+            return hit[1], hit[2]
+        if vid in DET_BUSY:
+            return None
+        DET_BUSY.add(vid)
+    try:
+        d = vod({'ac': ['detail'], 'ids': [vid]}, '{BASE}')
+        lst = d.get('list') or []
+        if lst:
+            v = lst[0]
+            pf = str(v.get('vod_play_from') or '')
+            pu = str(v.get('vod_play_url') or '')
+            if pu:
+                with LOCK:
+                    DET[vid] = (time.time(), pf, pu)
+                    if len(DET) > 6000:
+                        for old in list(DET)[:1200]:
+                            DET.pop(old, None)
+                return pf, pu
+    except Exception:
+        pass
+    finally:
+        with LOCK:
+            DET_BUSY.discard(vid)
+    return None
+
+def _is_detail_list(qs):
+    """影视仓(部分版本) 把分类列表当成「详情列表」请求：ac=detail&t=1&pg=1（不带 ids），
+    并且直接在列表条目上读 vod_play_url —— 没有就点不开（一直加载）。"""
+    if str(H._first(qs, 'ac', default='')).lower() != 'detail':
+        return False
+    if H._first(qs, 'ids', 'id') or H._first(qs, 'wd', 'keyword', 'k', 'key'):
+        return False
+    return bool(H._first(qs, 't', 'tid', 'type') or H._first(qs, 'pg', 'page'))
+
+def enrich(items, budget=2.2):
+    miss = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        vid = str(it.get('vod_id') or '')
+        with LOCK:
+            hit = DET.get(vid)
+        if hit and (time.time() - hit[0]) < DET_TTL:
+            it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2]
+        else:
+            miss.append(vid)
+    if miss:
+        futs = []
+        for vid in miss:
+            try:
+                futs.append(DET_POOL.submit(fetch_det, vid))
+            except RuntimeError:
+                break
+        try:
+            cf.wait(futs, timeout=budget)
+        except Exception:
+            pass
+        for vid in miss:
+            with LOCK:
+                hit = DET.get(vid)
+            if hit:
+                continue
+        for f in futs:
+            f.cancel() if not f.done() else None
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        vid = str(it.get('vod_id') or '')
+        with LOCK:
+            hit = DET.get(vid)
+        if hit:
+            it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2]
+        elif UID.fullmatch(vid):
+            # 详情还没补上：先给一个可直接起播的入口（/play?e=<vid> 会自动解析第一集）
+            it['vod_play_from'] = 'MediaHub'
+            it['vod_play_url'] = '▶ 播放${BASE}/play?e=' + vid + '&f=MediaHub'
+            try:
+                FILL_POOL.submit(fetch_det, vid)
+            except RuntimeError:
+                pass
+    return items
+
+def _resolve_play(play_id, flag=''):
+    pid = str(play_id or '')
+    if '|' in pid:
+        return ORIG_RESOLVE(pid, flag)
+    # 裸资源 id（列表里的 "▶ 播放" 入口）：取该片第一集再走原逻辑
+    d = vod({'ac': ['detail'], 'ids': [pid]}, '{BASE}')
+    lst = d.get('list') or []
+    if not lst:
+        return ''
+    pu = str(lst[0].get('vod_play_url') or '')
+    first = pu.split('$$$')[0].split('#')[0]
+    if '$' in first:
+        url = first.split('$', 1)[1]
+        q = U.parse_qs(U.urlsplit(url).query)
+        e = (q.get('e') or [''])[0]
+        f = (q.get('f') or [''])[0]
+        if e and '|' in e:
+            return ORIG_RESOLVE(e, f or flag)
+        if url.startswith('https://') or url.startswith('http://'):
+            return url
+    elif first.startswith('http'):
+        return first
+    return ''
 
 def vod(qs,base_url=''):
     # Every caller sees the correct origin; pre-warmed data always uses {BASE}.
@@ -195,6 +342,9 @@ def vod(qs,base_url=''):
     if not result.get('list'):
         with H._VOD_CACHE_LOCK:
             if not H._VOD_CACHE.get(k,(0,{}))[1].get('list'): H._VOD_CACHE.pop(k,None)
+    elif _is_detail_list(qs):
+        try: enrich(result['list'])
+        except Exception as exc: print('[mh] enrich',type(exc).__name__)
     return result
 
 def pending(vid): return str(int(time.time()/300)) if not BY_ID.get(vid) else BY_ID[vid]
@@ -351,6 +501,9 @@ class Server(H.Handler):
         super()._send_json(data,status)
 
 def activate():
+    global ORIG_RESOLVE
+    ORIG_RESOLVE=H.resolve_play
+    H.resolve_play=_resolve_play
     H.get_classes=classes
     H._load_baked_posters=boot
     H._douban_peek=peek
