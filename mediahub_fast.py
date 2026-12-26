@@ -300,11 +300,11 @@ def enrich(items, budget=2.2):
         with LOCK:
             hit = DET.get(vid)
         if hit:
-            it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2]
+            it['vod_play_from'], it['vod_play_url'] = hit[1], hit[2].replace('/play?e=', '/play?d=1&e=')
         elif UID.fullmatch(vid):
             # 详情还没补上：先给一个可直接起播的入口（/play?e=<vid> 会自动解析第一集）
             it['vod_play_from'] = 'MediaHub'
-            it['vod_play_url'] = '▶ 播放${BASE}/play?e=' + vid + '&f=MediaHub'
+            it['vod_play_url'] = '▶ 播放${BASE}/play?d=1&e=' + vid + '&f=MediaHub'
             try:
                 FILL_POOL.submit(fetch_det, vid)
             except RuntimeError:
@@ -469,6 +469,17 @@ class Server(H.Handler):
         path=U.unquote(U.urlsplit(self.path).path).rstrip('/')
         if path=='/play':
             _pq=U.parse_qs(U.urlsplit(self.path).query)
+            if _pq.get('d'):
+                try: _up=_resolve_play((_pq.get('e') or [''])[0],(_pq.get('f') or [''])[0])
+                except Exception: _up=''
+                if _up.startswith('http'):
+                    with LOCK: REPORT['play_redirect']=REPORT.get('play_redirect',0)+1
+                    self.send_response(302)
+                    self.send_header('Location',_up)
+                    self.send_header('Content-Length','0')
+                    self.send_header('Cache-Control','no-store')
+                    self.end_headers()
+                    return
             _e=(_pq.get('e') or [''])[0]
             with LOCK:
                 REPORT['play_reqs']=REPORT.get('play_reqs',0)+1
