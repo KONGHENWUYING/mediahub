@@ -2431,6 +2431,8 @@ h1{font-size:21px} li{margin:6px 0} .muted{color:#6b7e86}</style></head>
   <li>影视仓「线路合集」地址：<code>__BASE__/ysc.json</code></li>
   <li><b>免扫4K 专区（MediaHub + 20 个免扫4K站点，含 jar）：</b><code>__BASE__/easy4k.json</code></li>
   <li><b>Emby 客户端（爆米花 / SenPlayer / CapyPlayer）：</b>服务器地址 <code>__BASE__</code>，用户名密码随便填（里面含 9 个 MediaHub 库 + 12 个「免扫4K」库）</li>
+  <li><b>第三方入口 · 影猫の仓库（NoxTV，TV/手机 App；扫码登录 + VIP，封闭客户端，非 TVBox 源）：</b>官网下载 <a href="https://www.ymck.pro/">ymck.pro</a> · TV 版 <a href="https://www.ymck.pro/rebozj_tv-v1.0.2.apk">rebozj_tv-v1.0.2.apk</a> · 内容站 <a href="https://www.rebozj.cc">rebozj.cc</a></li>
+  <li><b>第三方入口 · 4K 网盘资源站（115/夸克/百度网盘 · BT 下载索引，非在线播放、非 TVBox 源）：</b>4KTOP <a href="https://4ktop.com/">4ktop.com</a>（115网盘/夸克）· iMAX4K <a href="https://www.imax4k.com/">imax4k.com</a>（百度/迅雷/夸克）</li>
   <li>或直接把 CMS 接口当源：<code>__BASE__/api.php/provide/vod/</code>（type=1）</li>
   <li>试一下列表：<a href="/api.php/provide/vod/?ac=list">/api.php/provide/vod/?ac=list</a></li>
   <li>搜索：<code>/api.php/provide/vod/?ac=videolist&amp;wd=繁花&amp;pg=1</code></li>
