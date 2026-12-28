@@ -2711,9 +2711,11 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
         vod = _py_detail(name, vid)
         eps = _emby_episodes_from_vod(vod) if vod else []
         if eps and 0 <= num < len(eps):
-            return {"MediaSources": [_py_media_source(eps[num], num, item_id, base)],
-                    "PlaySessionId": "ps-" + hashlib.md5(item_id.encode()).hexdigest()[:12],
-                    "ErrorCode": "Success"}
+            src = _py_media_source(eps[num], num, item_id, base)
+            if src.get("Path"):
+                return {"MediaSources": [src],
+                        "PlaySessionId": "ps-" + hashlib.md5(item_id.encode()).hexdigest()[:12],
+                        "ErrorCode": "Success"}
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
     name, vid = item_id.split(":")[1], item_id.split(":")[2]
     vod = _py_detail(name, vid)
@@ -2727,6 +2729,7 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     else:
         # 真剧集（一条线路几十集）：不预解析，客户端进季/集（pye:）后按集解析
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
+    srcs = [x for x in srcs if x.get("Path")]
     return {"MediaSources": srcs,
             "PlaySessionId": "ps-" + hashlib.md5(vid.encode()).hexdigest()[:12],
             "ErrorCode": "Success" if srcs else "NoMediaError"}
