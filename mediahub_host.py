@@ -2217,8 +2217,7 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
         return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
 
     # ---- 媒体库列表（爆米花首页走这里）----
-    if p == "/Library/MediaFolders" or p.startswith("/Library/MediaFolders") \
-            or p == "/Library/VirtualFolders" or p.startswith("/Library/VirtualFolders"):
+    if p.startswith("/Library/MediaFolders") or p.startswith("/Library/VirtualFolders"):
         vs = _emby_views()
         mfs = [{
             "Id": v["Id"], "Name": v["Name"], "Type": "CollectionFolder",
@@ -2444,7 +2443,15 @@ def _py_warm() -> None:
     def _run():
         for n in _PYV:
             with _PYSPI_SEM:
-                _py_spider(n)
+                sp = _py_spider(n)
+                if not sp:
+                    continue
+            for c in _py_view_classes(n):
+                tid = str(c.get("type_id"))
+                try:
+                    _py_list_items("pyv:%s:%s" % (n, tid), 0, 50, "")
+                except Exception:
+                    pass
     threading.Thread(target=_run, daemon=True).start()
 
 def _py_views_all() -> List[Dict[str, Any]]:
@@ -2525,11 +2532,22 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
     if not sp:
         return [], 0
     if wd:
-        try:
-            with _PYSPI_SEM:
-                r = sp.searchContent(wd, False) or {}
-        except Exception:
-            r = {}
+        key = "search:%s|%s" % (name, wd)
+        now = time.time()
+        r = None
+        with _PYV_LOCK:
+            hit = _PYV_CACHE.get(key)
+            if hit and (now - hit[0]) < 300:
+                r = hit[1]
+        if r is None:
+            try:
+                with _PYSPI_SEM:
+                    r = sp.searchContent(wd, False) or {}
+            except Exception:
+                r = {}
+            if r:
+                with _PYV_LOCK:
+                    _PYV_CACHE[key] = (now, r)
         lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
         out = [_py_item_obj(name, v, str(v.get("vod_id") or "")) for v in lst]
         return out, len(out)
@@ -2538,23 +2556,25 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
     pnum = max(1, start // spg + 1)
     key = "cat:%s|%s|%d" % (name, tid, pnum)
     now = time.time()
+    hit = None
     with _PYV_LOCK:
         hit = _PYV_CACHE.get(key)
-        if hit and (now - hit[0]) < 900:
-            lst, pcount = hit[1]
-        else:
-            lst, pcount = [], 1
-            try:
-                with _PYSPI_SEM:
-                    r = sp.categoryContent(tid, str(pnum), True, {}) or {}
-                lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
-                pcount = max(1, int(r.get("pagecount") or 1))
+    if hit and (now - hit[0]) < 900:
+        lst, pcount = hit[1]
+    else:
+        lst, pcount, r = [], 1, {}
+        try:
+            with _PYSPI_SEM:
+                r = sp.categoryContent(tid, str(pnum), True, {}) or {}
+            lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
+            pcount = max(1, int(r.get("pagecount") or 1))
+            with _PYV_LOCK:
                 _PYV_CACHE[key] = (now, (lst, pcount))
                 if len(_PYV_CACHE) > 500:
                     for k in list(_PYV_CACHE)[:100]:
                         _PYV_CACHE.pop(k, None)
-            except Exception as exc:
-                print("[host] py category %s|%s: %s" % (name, tid, exc))
+        except Exception as exc:
+            print("[host] py category %s|%s: %s" % (name, tid, exc))
     total = pcount * spg
     out = []
     for v in lst:
