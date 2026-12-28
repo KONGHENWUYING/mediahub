@@ -2216,6 +2216,19 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
             return ("json", {"Items": items, "TotalRecordCount": len(items)}, 200)
         return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
 
+    # ---- 媒体库列表（爆米花首页走这里）----
+    if p == "/Library/MediaFolders" or p.startswith("/Library/MediaFolders") \
+            or p == "/Library/VirtualFolders" or p.startswith("/Library/VirtualFolders"):
+        vs = _emby_views()
+        mfs = [{
+            "Id": v["Id"], "Name": v["Name"], "Type": "CollectionFolder",
+            "CollectionType": v.get("CollectionType", "Movies"),
+            "ServerId": _EMBY_SID, "ParentId": "0", "SortName": v["Name"],
+            "ImageTags": v.get("ImageTags", {}), "CanDelete": False, "CanDownload": False,
+            "Paths": [],
+        } for v in vs]
+        return ("json", {"Items": mfs, "TotalRecordCount": len(mfs)}, 200)
+
     # ---- 会话/进度 ----
     if p.startswith("/Sessions"):
         return ("status", None, 204)
