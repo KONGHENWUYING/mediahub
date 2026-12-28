@@ -1673,6 +1673,7 @@ def _emby_views() -> List[Dict[str, Any]]:
         out.extend(_okemby_views())
     except Exception as exc:
         print("[host] 免扫4K Emby views 异常: %s" % exc)
+    out.extend(_py_views_all())
     return out
 
 
@@ -1901,6 +1902,8 @@ def _emby_season_item(season: int, sname: str, vod: Dict[str, Any], count: int) 
 
 
 def _emby_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
+    if item_id.startswith(("pyi:", "pye:")):
+        return _py_item_detail(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
     vod = _emby_vod_detail(vid)
     if not vod:
@@ -1933,6 +1936,8 @@ def _emby_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
 
 
 def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
+    if item_id.startswith(("pyi:", "pye:")):
+        return _py_playback_info(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
     vod = _emby_vod_detail(vid)
     if not vod:
@@ -1958,6 +1963,8 @@ def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
 def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
                      extra: Optional[Dict[str, str]] = None) -> Tuple[List[Any], int]:
     """返回 (items, total)"""
+    if parent_id.startswith("pyv:") or (parent_id.startswith("se:") and parent_id.split(":")[1] in _PYV):
+        return _py_list_items(parent_id, start, limit, wd)
     if parent_id.startswith("se:"):
         kind, vid, season = _emby_item_id_parts(parent_id)
         vod = _emby_vod_detail(vid)
@@ -2255,6 +2262,8 @@ def _embyimg_fetch(item_id: str, width: str = "300") -> Tuple[bytes, str]:
 
 def _emby_image(item_id: str, qs: Dict[str, List[str]], base: str) -> Tuple[str, Any, int]:
     """图片：优先用列表时记下的封面（0 缓存查表），没有再去取详情。"""
+    if item_id.startswith(("pyi:", "pye:")):
+        return _py_image(item_id, base, qs)
     kind, vid, num = _emby_item_id_parts(item_id)
     _pic = ""
     with _EMBY_PIC_LOCK:
@@ -2297,6 +2306,8 @@ def _emby_image_from_pic(pic: str, item_id: str, base: str,
 
 
 def _emby_stream_url(item_id: str, base: str) -> str:
+    if item_id.startswith(("pyi:", "pye:")):
+        return _py_stream_url(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
     vod = _emby_vod_detail(vid)
     if not vod:
@@ -2377,6 +2388,397 @@ def build_py_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
         "lives": [], "parses": [], "flags": [], "wallpaper": "",
         "warningText": "影视仓 py 加载器源（椰子4K / 幕启星河） + MediaHub资源库 · 本配置由 mediahub_host.py 本地生成",
     }
+
+# ===================== Emby 层 · py 源桥接（椰子4K / 幕启星河） =====================
+# 把两个 py 源作为两个 Emby 虚拟库接入：浏览走它们的分类/搜索，播放用 playerContent
+# 解出的直链 302（不经过 Render 代理）。所有结果带短 TTL 缓存，py 工作最多 2 线程并发。
+_PYV = {"yezi4k": "椰子4K", "muqixinghe": "幕启星河"}
+_PYSPI: Dict[str, Any] = {}
+_PYSPI_LOCK = threading.Lock()
+_PYV_CACHE: Dict[str, Tuple[float, Any]] = {}
+_PYV_LOCK = threading.Lock()
+_PYSPI_SEM = threading.BoundedSemaphore(2)
+_PYWARMED = 0.0
+
+def _py_spider(name: str):
+    with _PYSPI_LOCK:
+        sp = _PYSPI.get(name)
+        if sp is not None:
+            return sp
+    data = _py_source_bytes(name)
+    if not data:
+        return None
+    try:
+        import types
+        mod = types.ModuleType("_mhub_py_" + name)
+        exec(compile(data.decode("utf-8"), "/py/%s.py" % name, "exec"), mod.__dict__)
+        sp = mod.Spider()
+        sp.init('')
+        with _PYSPI_LOCK:
+            _PYSPI[name] = sp
+        print("[host] py spider %s ready" % name)
+        return sp
+    except Exception as exc:
+        print("[host] py spider %s init failed: %s" % (name, exc))
+        return None
+
+def _py_warm() -> None:
+    global _PYWARMED
+    if time.time() - _PYWARMED < 120:
+        return
+    _PYWARMED = time.time()
+
+    def _run():
+        for n in _PYV:
+            with _PYSPI_SEM:
+                _py_spider(n)
+    threading.Thread(target=_run, daemon=True).start()
+
+def _py_views_all() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for n in _PYV:
+        for c in _py_view_classes(n):
+            ct = "movies" if str(c.get("type_name")) in ("电影", "短剧") else "tvshows"
+            out.append({
+                "Name": "%s · %s" % (_PYV[n], str(c.get("type_name") or c.get("type_id"))),
+                "Id": "pyv:%s:%s" % (n, c.get("type_id")),
+                "ServerId": _EMBY_SID,
+                "Type": "CollectionFolder",
+                "CollectionType": ct,
+                "IsFolder": True,
+                "MediaType": "Unknown",
+                "CanDelete": False,
+                "CanDownload": False,
+            })
+    return out
+
+def _py_view_classes(name: str) -> List[Dict[str, Any]]:
+    global _PYWARMED
+    if time.time() - _PYWARMED >= 120:
+        _py_warm()
+        _PYWARMED = time.time()
+    key = "cls:" + name
+    now = time.time()
+    with _PYV_LOCK:
+        hit = _PYV_CACHE.get(key)
+        if hit and (now - hit[0]) < 6 * 3600:
+            return hit[1]
+    sp = _py_spider(name)
+    cls: List[Dict[str, Any]] = []
+    if sp:
+        with _PYSPI_SEM:
+            try:
+                r = sp.homeContent(False)
+                # 只收点播类；__lv_* 是直播（央视/卫视/地方台），Emby 库装不下直播
+                cls = [c for c in (r.get("class") or [])
+                       if isinstance(c, dict) and c.get("type_id") is not None
+                       and "__lv_" not in str(c.get("type_id"))]
+            except Exception as exc:
+                print("[host] py views %s: %s" % (name, exc))
+    with _PYV_LOCK:
+        _PYV_CACHE[key] = (now, cls)
+        if len(_PYV_CACHE) > 500:
+            for k in list(_PYV_CACHE)[:100]:
+                _PYV_CACHE.pop(k, None)
+    return cls
+
+def _py_item_obj(name: str, vod: Dict[str, Any], vid: str) -> Dict[str, Any]:
+    pic = str(vod.get("vod_pic") or "")
+    if pic.startswith("{BASE}"):
+        pic = pic.replace("{BASE}", "http://127.0.0.1")
+    with _EMBY_PIC_LOCK:
+        _EMBY_PIC["pyi:%s:%s" % (name, vid)] = pic
+    d = _emby_item(vod, _emby_looks_series(vod))
+    d["Id"] = "pyi:%s:%s" % (name, vid)
+    return d
+
+def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[List[Any], int]:
+    # py 季列表：se:<name>:<vid>:<season>
+    if parent_id.startswith("se:"):
+        p = parent_id.split(":")
+        name, vid, season = p[1], p[2], int(p[3]) if len(p) > 3 else 1
+        vod = _py_detail(name, vid)
+        eps = _emby_episodes_from_vod(vod) if vod else []
+        all_ep = [(i, e) for i, e in enumerate(eps) if int(e.get("season") or 1) == season]
+        out = []
+        for i, e in all_ep[start:start + limit]:
+            d = _emby_episode_item(e, vod, i)
+            d["Id"] = "pye:%s:%s:%d" % (name, vid, i)
+            out.append(d)
+        return out, len(all_ep)
+    parts = parent_id.split(":")
+    name = parts[1] if len(parts) > 2 else ""
+    sp = _py_spider(name) if name in _PYV else None
+    if not sp:
+        return [], 0
+    if wd:
+        try:
+            with _PYSPI_SEM:
+                r = sp.searchContent(wd, False) or {}
+        except Exception:
+            r = {}
+        lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
+        out = [_py_item_obj(name, v, str(v.get("vod_id") or "")) for v in lst]
+        return out, len(out)
+    tid = parts[2]
+    spg = int(limit) if int(limit) > 0 else 20
+    pnum = max(1, start // spg + 1)
+    key = "cat:%s|%s|%d" % (name, tid, pnum)
+    now = time.time()
+    with _PYV_LOCK:
+        hit = _PYV_CACHE.get(key)
+        if hit and (now - hit[0]) < 900:
+            lst, pcount = hit[1]
+        else:
+            lst, pcount = [], 1
+            try:
+                with _PYSPI_SEM:
+                    r = sp.categoryContent(tid, str(pnum), True, {}) or {}
+                lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
+                pcount = max(1, int(r.get("pagecount") or 1))
+                _PYV_CACHE[key] = (now, (lst, pcount))
+                if len(_PYV_CACHE) > 500:
+                    for k in list(_PYV_CACHE)[:100]:
+                        _PYV_CACHE.pop(k, None)
+            except Exception as exc:
+                print("[host] py category %s|%s: %s" % (name, tid, exc))
+    total = pcount * spg
+    out = []
+    for v in lst:
+        d = _py_item_obj(name, v, str(v.get("vod_id") or ""))
+        out.append(d)
+    return out, total
+
+def _py_detail(name: str, vid: str) -> Optional[Dict[str, Any]]:
+    key = "det:" + name + "|" + vid
+    now = time.time()
+    with _PYV_LOCK:
+        hit = _PYV_CACHE.get(key)
+        if hit and (now - hit[0]) < 1800:
+            return hit[1]
+    sp = _py_spider(name)
+    vod: Optional[Dict[str, Any]] = None
+    if sp:
+        with _PYSPI_SEM:
+            try:
+                d = sp.detailContent([vid]) or {}
+                lst = d.get("list") or []
+                if lst:
+                    vod = lst[0]
+            except Exception as exc:
+                print("[host] py detail %s|%s: %s" % (name, vid, exc))
+    with _PYV_LOCK:
+        _PYV_CACHE[key] = (now, vod)
+        if len(_PYV_CACHE) > 400:
+            for k in list(_PYV_CACHE)[:100]:
+                _PYV_CACHE.pop(k, None)
+    return vod
+
+def _py_resolve(name: str, vod: Dict[str, Any], ep: Dict[str, Any]) -> str:
+    raw = str(ep.get("url") or "")
+    if raw.startswith("http"):
+        return raw
+    if not raw:
+        return ""
+    key = "url:%s|%s|ep%s" % (name, str(vod.get("vod_id") or ""), ep.get("index", ""))
+    now = time.time()
+    with _PYV_LOCK:
+        hit = _PYV_CACHE.get(key)
+        if hit and (now - hit[0]) < 600:
+            return hit[1]
+    sp = _py_spider(name)
+    url = ""
+    if sp and raw:
+        fl = str(vod.get("vod_play_from") or "").split("$$$")[0]
+        with _PYSPI_SEM:
+            try:
+                pr = sp.playerContent(fl, raw, None) or {}
+                url = str(pr.get("url") or "")
+            except Exception as exc:
+                print("[host] py resolve %s|%s: %s" % (name, key, exc))
+    with _PYV_LOCK:
+        _PYV_CACHE[key] = (now, url)
+        if len(_PYV_CACHE) > 400:
+            for k in list(_PYV_CACHE)[:100]:
+                _PYV_CACHE.pop(k, None)
+    return url
+
+def _py_ep_parts(item_id: str) -> Tuple[str, str, int]:
+    p = item_id.split(":")
+    return p[1], p[2], int(p[3]) if len(p) > 3 else 0
+
+def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str) -> Dict[str, Any]:
+    name = item_id.split(":")[1] if item_id.count(":") >= 2 else ""
+    vid = item_id.split(":")[2] if item_id.count(":") >= 3 else ""
+    sp = _py_spider(name)
+    url = ""
+    if sp:
+        vodc = _py_detail(name, vid) or {}
+        fl = str(vodc.get("vod_play_from") or "").split("$$$")[0]
+        r0 = str(ep.get("url") or "")
+        key = "url:%s|%s|ep%s" % (name, vid, ep.get("index", number))
+        now = time.time()
+        with _PYV_LOCK:
+            hit = _PYV_CACHE.get(key)
+            if hit and (now - hit[0]) < 600:
+                url = hit[1]
+            else:
+                url = ""
+        if not url:
+            if r0.startswith("http"):
+                url = r0
+            else:
+                with _PYSPI_SEM:
+                    try:
+                        pr = sp.playerContent(fl, r0, None) or {}
+                        url = str(pr.get("url") or "")
+                    except Exception:
+                        url = ""
+                with _PYV_LOCK:
+                    _PYV_CACHE[key] = (now, url)
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").lower() or "mkv"
+    msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
+    return {
+        "Id": msid,
+        "Name": str(ep.get("name") or ("%d" % (number + 1))),
+        "Path": url,
+        "Protocol": "Http",
+        "Container": ext,
+        "Size": 0, "Bitrate": 0, "RunTimeTicks": 0,
+        "SupportsDirectStream": True, "SupportsDirectPlay": True, "SupportsTranscoding": False,
+        "IsInfiniteStream": False, "IsRemote": True,
+        "DirectStreamUrl": "%s/emby/Videos/%s/stream?static=true&MediaSourceId=%s&api_key=%s"
+                           % (base, urllib.parse.quote(item_id), msid, _EMBY_TOKEN),
+        "MediaStreams": [
+            {"Index": 0, "Type": "Video", "Codec": "h264", "IsInterlaced": False, "IsDefault": True,
+             "IsExternal": False},
+            {"Index": 1, "Type": "Audio", "Codec": "aac", "IsDefault": True, "IsExternal": False},
+        ],
+        "MediaAttachments": [], "Formats": [], "RequiredHttpHeaders": {},
+    }
+
+def _py_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
+    if item_id.startswith("pye:"):
+        name, vid, num = _py_ep_parts(item_id)
+        vod = _py_detail(name, vid)
+        if not vod:
+            return None
+        eps = _emby_episodes_from_vod(vod)
+        if not (0 <= num < len(eps)):
+            return None
+        ep = _emby_episode_item(eps[num], vod, num)
+        ep["Id"] = item_id
+        ep["MediaSources"] = [_py_media_source(eps[num], num, item_id, base)]
+        ep["Path"] = str(eps[num].get("url") or "")
+        ep["Overview"] = str(vod.get("vod_remarks") or "")
+        return ep
+    name, vid = item_id.split(":")[1], item_id.split(":")[2]
+    vod = _py_detail(name, vid)
+    if not vod:
+        return None
+    eps = _emby_episodes_from_vod(vod)
+    item = _py_item_obj(name, vod, vid)
+    item["Overview"] = str(vod.get("vod_content") or vod.get("vod_remarks") or "")
+    lines = _py_lines(vod)
+    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1
+    item["Series"] = (not multi_line_movie) and len(eps) > 1
+    if multi_line_movie or len(eps) <= 1:
+        # 单片（含多线路）：直接给 MediaSources，不按季展示
+        if eps:
+            item["MediaSources"] = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:4])]
+            item["Path"] = str(eps[0].get("url") or "")
+    else:
+        seasons: Dict[int, str] = {}
+        for e in eps:
+            s = int(e.get("season") or 1)
+            seasons[s] = seasons.get(s, "") or (e.get("season_name") or "")
+        item["Seasons"] = [{"Id": "se:%s:%s:%d" % (name, vid, s)} for s in sorted(seasons)]
+        item["EpisodeCount"] = len(eps)
+        item["RecursiveItemCount"] = len(eps)
+    return item
+
+def _py_lines(vod: Dict[str, Any]) -> Dict[int, int]:
+    """$$$ 分隔的是「线路」：{线路序: 该线路集数}。"""
+    lines: Dict[int, int] = {}
+    for e in _emby_episodes_from_vod(vod):
+        s = int(e.get("season") or 1)
+        lines[s] = lines.get(s, 0) + 1
+    return lines
+
+def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
+    if item_id.startswith("pye:"):
+        name, vid, num = _py_ep_parts(item_id)
+        vod = _py_detail(name, vid)
+        eps = _emby_episodes_from_vod(vod) if vod else []
+        if eps and 0 <= num < len(eps):
+            return {"MediaSources": [_py_media_source(eps[num], num, item_id, base)],
+                    "PlaySessionId": "ps-" + hashlib.md5(item_id.encode()).hexdigest()[:12],
+                    "ErrorCode": "Success"}
+        return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
+    name, vid = item_id.split(":")[1], item_id.split(":")[2]
+    vod = _py_detail(name, vid)
+    eps = _emby_episodes_from_vod(vod) if vod else []
+    lines = _py_lines(vod)
+    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1   # 双线路单片（幕启星河电影）
+    if multi_line_movie:
+        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:4])]
+    elif len(eps) <= 50:
+        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps)]
+    else:
+        # 真剧集（一条线路几十集）：不预解析，客户端进季/集（pye:）后按集解析
+        return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
+    return {"MediaSources": srcs,
+            "PlaySessionId": "ps-" + hashlib.md5(vid.encode()).hexdigest()[:12],
+            "ErrorCode": "Success" if srcs else "NoMediaError"}
+
+def _py_stream_url(item_id: str, base: str) -> str:
+    if item_id.startswith("pye:"):
+        name, vid, num = _py_ep_parts(item_id)
+    else:
+        name, vid, num = item_id.split(":")[1], item_id.split(":")[2], 0
+    vod = _py_detail(name, vid)
+    if not vod:
+        return ""
+    eps = _emby_episodes_from_vod(vod)
+    if not eps:
+        return ""
+    idx = num if 0 <= num < len(eps) else 0
+    e = eps[idx]
+    raw = str(e.get("url") or "")
+    if raw.startswith("http"):
+        return raw
+    sp = _py_spider(name)
+    if not sp:
+        return ""
+    fl = str(vod.get("vod_play_from") or "").split("$$$")[0]
+    try:
+        pr = sp.playerContent(fl, raw, None) or {}
+        return str(pr.get("url") or "")
+    except Exception as exc:
+        print("[host] py stream %s|%s: %s" % (name, vid, exc))
+        return ""
+
+def _py_image(item_id: str, base: str, qs: Dict[str, List[str]]) -> Tuple[str, Any, int]:
+    pic = ""
+    with _EMBY_PIC_LOCK:
+        pic = _EMBY_PIC.get(item_id, "")
+        if not pic and item_id.startswith("pye:"):
+            pp2 = item_id.split(":")
+            if len(pp2) >= 3:
+                pic = _EMBY_PIC.get("pyi:%s:%s" % (pp2[1], pp2[2]), "")
+    if not pic:
+        pp = item_id.split(":")
+        if len(pp) >= 3:
+            vod = _py_detail(pp[1], pp[2])
+            pic = str((vod or {}).get("vod_pic") or "")
+    if not pic:
+        return ("status", None, 404)
+    if pic.startswith("{BASE}"):
+        pic = pic.replace("{BASE}", base)
+    data, ctype = _fetch_image(pic)
+    if data:
+        return ("bytes", (data, ctype), 200)
+    return ("redirect", pic, 302)
 
 def build_easy4k_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
     base = "%s://%s" % (proto, host_header)
@@ -2474,7 +2876,7 @@ h1{font-size:21px} li{margin:6px 0} .muted{color:#6b7e86}</style></head>
   <li>影视仓「线路合集」地址：<code>__BASE__/ysc.json</code></li>
   <li><b>免扫4K 专区（MediaHub + 20 个免扫4K站点，含 jar）：</b><code>__BASE__/easy4k.json</code></li>
   <li><b>影视仓 py 加载器源（椰子4K / 幕启星河，type:3）：</b><code>__BASE__/py.json</code>（爬虫：<code>__BASE__/py/yezi4k.py</code> · <code>__BASE__/py/muqixinghe.py</code>）</li>
-  <li><b>Emby 客户端（爆米花 / SenPlayer / CapyPlayer）：</b>服务器地址 <code>__BASE__</code>，用户名密码随便填（里面含 9 个 MediaHub 库 + 12 个「免扫4K」库）</li>
+  <li><b>Emby 客户端（爆米花 / SenPlayer / CapyPlayer）：</b>服务器地址 <code>__BASE__</code>，用户名密码随便填（里面含 9 个 MediaHub 库 + 12 个「免扫4K」库 + 10 个「py 源」库：椰子4K / 幕启星河）</li>
   <li>或直接把 CMS 接口当源：<code>__BASE__/api.php/provide/vod/</code>（type=1）</li>
   <li>试一下列表：<a href="/api.php/provide/vod/?ac=list">/api.php/provide/vod/?ac=list</a></li>
   <li>搜索：<code>/api.php/provide/vod/?ac=videolist&amp;wd=繁花&amp;pg=1</code></li>
