@@ -42,6 +42,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
+_EMBY_TRACE: List[str] = []
+
 
 # --------------------------------------------------------------------
 # 加载爬虫（同目录的 .py）
@@ -2255,6 +2257,59 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if parts and parts[0] == "Shows":
         sid = parts[1] if len(parts) > 1 else ""
         rest = "/".join(parts[2:])
+        if sid.startswith("pyi:"):
+            # py 源剧集：/Shows/{pyi}/Seasons、/Shows/{pyi}/Episodes、/Shows/{pyi}
+            ip = sid.split(":")
+            if len(ip) >= 3:
+                nm, vnum = ip[1], ip[2]
+                pvod = _py_detail(nm, vnum)
+                if not pvod:
+                    return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+                peps = _emby_episodes_from_vod(pvod)
+                if rest == "Seasons":
+                    seas: Dict[int, List[Any]] = {}
+                    for e in peps:
+                        s = int(e.get("season") or 1)
+                        if s not in seas:
+                            seas[s] = [e.get("season_name") or "", 0]
+                        seas[s][1] += 1
+                    items = [{
+                        "Name": seas[s][0] or ("第%d季" % s),
+                        "ServerId": _EMBY_SID,
+                        "Id": "se:%s:%s:%d" % (nm, vnum, s),
+                        "Type": "Season", "MediaType": "Video",
+                        "IndexNumber": s, "SeriesId": sid,
+                        "SeriesName": str(pvod.get("vod_name") or ""),
+                        "IsFolder": True, "ChildCount": seas[s][1],
+                        "ImageTags": {}, "BackdropImageTags": [],
+                    } for s in sorted(seas)]
+                    return ("json", {"Items": items, "TotalRecordCount": len(items)}, 200)
+                if rest == "Episodes":
+                    season_id = _first(qs, "SeasonId", default="")
+                    season = 0
+                    if season_id:
+                        sse = season_id.split(":")
+                        if len(sse) >= 4 and sse[0] == "se":
+                            try:
+                                season = int(sse[3])
+                            except Exception:
+                                season = 0
+                    items = []
+                    for i, e in enumerate(peps):
+                        if season and int(e.get("season") or 1) != season:
+                            continue
+                        it = _emby_episode_item(e, pvod, i)
+                        it["Id"] = "pye:%s:%s:%d" % (nm, vnum, i)
+                        it["SeriesId"] = sid
+                        it["SeasonId"] = "se:%s:%s:%d" % (nm, vnum, int(e.get("season") or 1))
+                        items.append(it)
+                    return ("json", {"Items": items, "TotalRecordCount": len(items)}, 200)
+                if rest == "":
+                    d = _py_item_detail(sid, base)
+                    if d:
+                        return ("json", d, 200)
+                    return ("json", {"error": "not found"}, 404)
+                return ("json", {}, 200)
         vod = _emby_vod_detail(sid)
         if not vod:
             # 免扫4K 远程 Emby 的剧集
@@ -2724,19 +2779,23 @@ def _py_detail(name: str, vid: str) -> Optional[Dict[str, Any]]:
     now = time.time()
     with _PYV_LOCK:
         hit = _PYV_CACHE.get(key)
-        if hit and (now - hit[0]) < 1800:
+        # 失败结果( None )只缓存 30 秒：一次上游抖动不能把这条详情锁死 30 分钟
+        if hit and (now - hit[0]) < (1800 if hit[1] else 30):
             return hit[1]
     sp = _py_spider(name)
     vod: Optional[Dict[str, Any]] = None
     if sp:
-        with _PYSPI_SEM:
-            try:
-                d = sp.detailContent([vid]) or {}
-                lst = d.get("list") or []
-                if lst:
-                    vod = lst[0]
-            except Exception as exc:
-                print("[host] py detail %s|%s: %s" % (name, vid, exc))
+        for attempt in (1, 2):
+            with _PYSPI_SEM:
+                try:
+                    d = sp.detailContent([vid]) or {}
+                    lst = d.get("list") or []
+                    if lst:
+                        vod = lst[0]
+                        break
+                except Exception as exc:
+                    print("[host] py detail %s|%s try%d: %s" % (name, vid, attempt, exc))
+            time.sleep(0.4)
     with _PYV_LOCK:
         _PYV_CACHE[key] = (now, vod)
         if len(_PYV_CACHE) > 400:
@@ -3245,6 +3304,12 @@ class Handler(BaseHTTPRequestHandler):
                 _body = self._read_body()
                 _epath = urllib.parse.unquote(parsed.path)
                 _kind, _payload, _status = emby_dispatch(self.command, _epath, qs, _body, _base)
+                try:
+                    _EMBY_TRACE.append("EMBY %s %s -> %s %.0fms" % (
+                        self.command, _epath[-56:], _status, (time.time() - self._t0) * 1000))
+                    del _EMBY_TRACE[:-20]
+                except Exception:
+                    pass
                 if _kind == "json":
                     self._send_json(_payload, _status)
                 elif _kind == "bytes":
@@ -3366,6 +3431,7 @@ class Handler(BaseHTTPRequestHandler):
                     "img_cache": _img_n,
                     "vod_cache": len(_VOD_CACHE),
                     "keepwarm": int(_KEEPWARM_LAST),
+                    "emby_recent": list(_EMBY_TRACE[-20:]),
                 })
                 try:
                     threading.Thread(target=_keep_warm_bg, daemon=True).start()
