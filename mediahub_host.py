@@ -2550,6 +2550,28 @@ _PYSPI_LOCK = threading.Lock()
 _PYV_CACHE: Dict[str, Tuple[float, Any]] = {}
 _PYV_LOCK = threading.Lock()
 _PYSPI_SEM = threading.BoundedSemaphore(2)
+_PYSPI_SEMS: Dict[str, Any] = {}
+_PYSPI_SEMS_LOCK = threading.Lock()
+
+def _py_sem(name: str):
+    with _PYSPI_SEMS_LOCK:
+        s = _PYSPI_SEMS.get(name)
+        if s is None:
+            s = threading.BoundedSemaphore(2)
+            _PYSPI_SEMS[name] = s
+        return s
+
+def _py_net(name: str, timeout: float):
+    """拿该源自己的并发名额（最多等 timeout 秒）；拿不到返回 None，调用方立刻回缓存/空。"""
+    s = _py_sem(name)
+    return s if s.acquire(timeout=timeout) else None
+
+def _py_net_done(s) -> None:
+    try:
+        if s is not None:
+            s.release()
+    except Exception:
+        pass
 _PYWARMED = 0.0
 
 def _py_spider(name: str):
@@ -2678,7 +2700,8 @@ def _py_view_classes_fetch(name: str) -> List[Dict[str, Any]]:
     sp = _py_spider(name)
     cls: List[Dict[str, Any]] = []
     if sp:
-        with _PYSPI_SEM:
+        _s = _py_net(name, 25)
+        if _s is not None:
             try:
                 r = sp.homeContent(False)
                 cls = [c for c in (r.get("class") or [])
@@ -2686,6 +2709,8 @@ def _py_view_classes_fetch(name: str) -> List[Dict[str, Any]]:
                        and "__lv_" not in str(c.get("type_id"))]
             except Exception as exc:
                 print("[host] py views %s: %s" % (name, exc))
+            finally:
+                _py_net_done(_s)
     if cls:
         now = time.time()
         with _PYV_LOCK:
@@ -2732,10 +2757,15 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
             if hit and (now - hit[0]) < 300:
                 r = hit[1]
         if r is None:
-            try:
-                with _PYSPI_SEM:
+            _s = _py_net(name, 10)
+            if _s is not None:
+                try:
                     r = sp.searchContent(wd, False) or {}
-            except Exception:
+                except Exception:
+                    r = {}
+                finally:
+                    _py_net_done(_s)
+            else:
                 r = {}
             if r:
                 with _PYV_LOCK:
@@ -2755,18 +2785,21 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
         lst, pcount = hit[1]
     else:
         lst, pcount, r = [], 1, {}
-        try:
-            with _PYSPI_SEM:
+        _s = _py_net(name, 10)
+        if _s is not None:
+            try:
                 r = sp.categoryContent(tid, str(pnum), True, {}) or {}
-            lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
-            pcount = max(1, int(r.get("pagecount") or 1))
-            with _PYV_LOCK:
-                _PYV_CACHE[key] = (now, (lst, pcount))
-                if len(_PYV_CACHE) > 500:
-                    for k in list(_PYV_CACHE)[:100]:
-                        _PYV_CACHE.pop(k, None)
-        except Exception as exc:
-            print("[host] py category %s|%s: %s" % (name, tid, exc))
+                lst = [v for v in (r.get("list") or []) if isinstance(v, dict)]
+                pcount = max(1, int(r.get("pagecount") or 1))
+                with _PYV_LOCK:
+                    _PYV_CACHE[key] = (now, (lst, pcount))
+                    if len(_PYV_CACHE) > 500:
+                        for k in list(_PYV_CACHE)[:100]:
+                            _PYV_CACHE.pop(k, None)
+            except Exception as exc:
+                print("[host] py category %s|%s: %s" % (name, tid, exc))
+            finally:
+                _py_net_done(_s)
     total = pcount * spg
     out = []
     for v in lst:
@@ -2774,7 +2807,7 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
         out.append(d)
     return out, total
 
-def _py_detail(name: str, vid: str) -> Optional[Dict[str, Any]]:
+def _py_detail(name: str, vid: str, wait: float = 10.0) -> Optional[Dict[str, Any]]:
     key = "det:" + name + "|" + vid
     now = time.time()
     with _PYV_LOCK:
@@ -2786,15 +2819,19 @@ def _py_detail(name: str, vid: str) -> Optional[Dict[str, Any]]:
     vod: Optional[Dict[str, Any]] = None
     if sp:
         for attempt in (1, 2):
-            with _PYSPI_SEM:
-                try:
-                    d = sp.detailContent([vid]) or {}
-                    lst = d.get("list") or []
-                    if lst:
-                        vod = lst[0]
-                        break
-                except Exception as exc:
-                    print("[host] py detail %s|%s try%d: %s" % (name, vid, attempt, exc))
+            _s = _py_net(name, wait)
+            if _s is None:
+                break
+            try:
+                d = sp.detailContent([vid]) or {}
+                lst = d.get("list") or []
+                if lst:
+                    vod = lst[0]
+                    break
+            except Exception as exc:
+                print("[host] py detail %s|%s try%d: %s" % (name, vid, attempt, exc))
+            finally:
+                _py_net_done(_s)
             time.sleep(0.4)
     with _PYV_LOCK:
         _PYV_CACHE[key] = (now, vod)
@@ -2819,12 +2856,15 @@ def _py_resolve(name: str, vod: Dict[str, Any], ep: Dict[str, Any]) -> str:
     url = ""
     if sp and raw:
         fl = str(vod.get("vod_play_from") or "").split("$$$")[0]
-        with _PYSPI_SEM:
+        _s = _py_net(name, 12)
+        if _s is not None:
             try:
                 pr = sp.playerContent(fl, raw, None) or {}
                 url = str(pr.get("url") or "")
             except Exception as exc:
                 print("[host] py resolve %s|%s: %s" % (name, key, exc))
+            finally:
+                _py_net_done(_s)
     with _PYV_LOCK:
         _PYV_CACHE[key] = (now, url)
         if len(_PYV_CACHE) > 400:
@@ -2857,14 +2897,18 @@ def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str) -
             if r0.startswith("http"):
                 url = r0
             else:
-                with _PYSPI_SEM:
+                _s = _py_net(name, 12)
+                if _s is not None:
                     try:
                         pr = sp.playerContent(fl, r0, None) or {}
                         url = str(pr.get("url") or "")
                     except Exception:
                         url = ""
-                with _PYV_LOCK:
-                    _PYV_CACHE[key] = (now, url)
+                    finally:
+                        _py_net_done(_s)
+                if url:
+                    with _PYV_LOCK:
+                        _PYV_CACHE[key] = (now, url)
     ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").lower() or "mkv"
     msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
     return {
@@ -3001,8 +3045,12 @@ def _py_image(item_id: str, base: str, qs: Dict[str, List[str]]) -> Tuple[str, A
     if not pic:
         pp = item_id.split(":")
         if len(pp) >= 3:
-            vod = _py_detail(pp[1], pp[2])
+            # 只肯等 0.4s：爆米花并发拉海报时，不能因为上游慢把图片请求都堵死
+            vod = _py_detail(pp[1], pp[2], wait=0.4)
             pic = str((vod or {}).get("vod_pic") or "")
+            if pic:
+                with _EMBY_PIC_LOCK:
+                    _EMBY_PIC["pyi:%s:%s" % (pp[1], pp[2])] = pic
     if not pic:
         return ("status", None, 404)
     if pic.startswith("{BASE}"):
