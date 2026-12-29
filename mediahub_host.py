@@ -70,10 +70,52 @@ CLASSES: Optional[List[Dict[str, str]]] = None
 CLASS_LOCK = threading.Lock()
 
 
+# 默认分类表（与 mediahub_zhetian 的 9 个库一一对应）：上游超时/断网时兜底，保证 Emby 库列表不空
+_DEFAULT_CLASSES: List[Dict[str, str]] = [
+    {"type_id": "1", "type_name": "最新资源", "_tid": "latest"},
+    {"type_id": "2", "type_name": "1080p·手机可播", "_tid": "kw:1080p"},
+    {"type_id": "3", "type_name": "4K专区", "_tid": "kw:4K"},
+    {"type_id": "4", "type_name": "蓝光原盘", "_tid": "kw:蓝光"},
+    {"type_id": "5", "type_name": "合集", "_tid": "kw:合集"},
+    {"type_id": "6", "type_name": "2026年", "_tid": "year:2026"},
+    {"type_id": "7", "type_name": "2025年", "_tid": "year:2025"},
+    {"type_id": "8", "type_name": "2024年", "_tid": "year:2024"},
+    {"type_id": "9", "type_name": "2023年", "_tid": "year:2023"},
+]
+MH_CLASSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".mh_classes.json")
+_CLS_REFRESHING = {"on": False}
+
+def _classes_fetch_bg() -> None:
+    """后台向上游拉真实分类，成功后更新 CLASSES 并落盘。"""
+    if _CLS_REFRESHING["on"]:
+        return
+    _CLS_REFRESHING["on"] = True
+    def _run():
+        global CLASSES
+        try:
+            home = SPIDER.homeContent(False) or {}
+            got: List[Dict[str, str]] = []
+            for index, item in enumerate(home.get("class", []) or [], 1):
+                if isinstance(item, dict):
+                    got.append({"type_id": str(index),
+                                "type_name": str(item.get("type_name", "")),
+                                "_tid": str(item.get("type_id", ""))})
+            if got:
+                with CLASS_LOCK:
+                    CLASSES = got
+                try:
+                    with open(MH_CLASSES_FILE, "w", encoding="utf-8") as fh:
+                        json.dump(got, fh, ensure_ascii=False)
+                except Exception:
+                    pass
+        except Exception as exc:
+            print("[host] 分类后台刷新失败: %s" % exc)
+        finally:
+            _CLS_REFRESHING["on"] = False
+    threading.Thread(target=_run, daemon=True).start()
+
 def get_classes() -> List[Dict[str, str]]:
-    """分类表：优先用爬虫的 class_name/class_url，否则用 homeContent()['class']。
-    对外 type_id 用 "1","2",... 数字序号；_tid 保存爬虫内部 tid。
-    """
+    """分类表：class_name/class_url → 磁盘缓存 → 内置默认表（绝不等网络），后台再刷新。"""
     global CLASSES
     if CLASSES is not None:
         return CLASSES
@@ -88,16 +130,15 @@ def get_classes() -> List[Dict[str, str]]:
                 result.append({"type_id": str(index), "type_name": str(name), "_tid": str(url)})
         if not result:
             try:
-                home = SPIDER.homeContent(False) or {}
-                for index, item in enumerate(home.get("class", []) or [], 1):
-                    if isinstance(item, dict):
-                        result.append({
-                            "type_id": str(index),
-                            "type_name": str(item.get("type_name", "")),
-                            "_tid": str(item.get("type_id", "")),
-                        })
-            except Exception as exc:
-                print("[host] 读取分类失败: %s" % exc)
+                if os.path.isfile(MH_CLASSES_FILE):
+                    d = json.load(open(MH_CLASSES_FILE, "r", encoding="utf-8"))
+                    if isinstance(d, list) and d and isinstance(d[0], dict) and d[0].get("_tid"):
+                        result = d
+            except Exception:
+                pass
+        if not result:
+            result = [dict(x) for x in _DEFAULT_CLASSES]
+            _classes_fetch_bg()
         CLASSES = result
         return CLASSES
 
@@ -1523,10 +1564,11 @@ def _okemby_get(path: str, params: Optional[Dict[str, Any]] = None, timeout: int
     return data
 
 
-def _okemby_views() -> List[Dict[str, Any]]:
+_OKEMBY_VIEWS_LOCK = threading.Lock()
+_OKEMBY_VIEWS_BUSY = {"on": False}
+
+def _okemby_views_refresh() -> List[Dict[str, Any]]:
     now = time.time()
-    if _OKEMBY_VIEWS.get("items") and (now - float(_OKEMBY_VIEWS.get("ts") or 0)) < 600:
-        return list(_OKEMBY_VIEWS["items"])
     out: List[Dict[str, Any]] = []
     try:
         d = _okemby_get("/Users/%s/Views" % _OKEMBY_UID)
@@ -1548,6 +1590,35 @@ def _okemby_views() -> List[Dict[str, Any]]:
         _OKEMBY_VIEWS["ts"] = now
         _OKEMBY_VIEWS["items"] = out
     return out
+
+def _okemby_views() -> List[Dict[str, Any]]:
+    """永不阻塞：有旧值就先回旧值并后台刷新；没缓存最多等 2.5s。"""
+    now = time.time()
+    items = _OKEMBY_VIEWS.get("items")
+    ts = float(_OKEMBY_VIEWS.get("ts") or 0)
+    if items and (now - ts) < 600:
+        return list(items)
+    if items:
+        if not _OKEMBY_VIEWS_BUSY["on"]:
+            _OKEMBY_VIEWS_BUSY["on"] = True
+            def _bg():
+                try:
+                    _okemby_views_refresh()
+                finally:
+                    _OKEMBY_VIEWS_BUSY["on"] = False
+            threading.Thread(target=_bg, daemon=True).start()
+        return list(items)
+    # 冷启动没缓存：最多等 2.5 秒，超时也让请求先回去（线程继续跑完）
+    done = threading.Event()
+    box: Dict[str, Any] = {}
+    def _bg2():
+        try:
+            box["items"] = _okemby_views_refresh()
+        finally:
+            done.set()
+    threading.Thread(target=_bg2, daemon=True).start()
+    done.wait(2.5)
+    return list(box.get("items") or [])
 
 
 def _okemby_map_item(it: Dict[str, Any]) -> Dict[str, Any]:
@@ -1965,6 +2036,13 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
     """返回 (items, total)"""
     if parent_id.startswith("pyv:") or (parent_id.startswith("se:") and parent_id.split(":")[1] in _PYV):
         return _py_list_items(parent_id, start, limit, wd)
+    if parent_id in ("0", "root"):
+        # 根目录 = 全部媒体库（部分客户端首页直接拉 ParentId=0）
+        vs = _emby_views()
+        items = [{"Name": v["Name"], "ServerId": _EMBY_SID, "Id": v["Id"],
+                  "Type": "CollectionFolder", "CollectionType": v.get("CollectionType", "movies"),
+                  "IsFolder": True, "MediaType": "Unknown"} for v in vs]
+        return items, len(items)
     if parent_id.startswith("se:"):
         kind, vid, season = _emby_item_id_parts(parent_id)
         vod = _emby_vod_detail(vid)
@@ -2108,6 +2186,13 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
             return ("json", d, 200)
         if len(parts) >= 4 and parts[2] == "PlayedItems":
             return ("json", {"Played": True}, 200)
+
+    # ---- 计数（部分客户端首页会拉）----
+    if len(parts) >= 1 and parts[0] == "Items" and len(parts) >= 2 and parts[1] == "Counts":
+        return ("json", {"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0,
+                         "ArtistCount": 0, "ProgramCount": 0, "TrailerCount": 0,
+                         "SongCount": 0, "AlbumCount": 0, "MusicVideoCount": 0,
+                         "BoxSetCount": 0, "BookCount": 0, "ItemCount": 0}, 200)
 
     # ---- 批量 items ----
     # ---- 搜索提示（Jellyfin 风格：/Search/Hints、/Users/{uid}/SearchHints）----
@@ -2434,24 +2519,41 @@ def _py_spider(name: str):
         print("[host] py spider %s init failed: %s" % (name, exc))
         return None
 
+_PYWARM_LOCK = threading.Lock()
+_PYWARM_RUNNING = False
+
 def _py_warm() -> None:
-    global _PYWARMED
-    if time.time() - _PYWARMED < 120:
-        return
+    """后台预热：加载 spider → 取各视图分类（落盘）→ 预取每个视图首页（进 900s 分类缓存）。"""
+    global _PYWARM_RUNNING, _PYWARMED
+    with _PYWARM_LOCK:
+        if _PYWARM_RUNNING:
+            return
+        _PYWARM_RUNNING = True
     _PYWARMED = time.time()
 
     def _run():
-        for n in _PYV:
-            with _PYSPI_SEM:
-                sp = _py_spider(n)
-                if not sp:
-                    continue
-            for c in _py_view_classes(n):
-                tid = str(c.get("type_id"))
+        global _PYWARM_RUNNING
+        try:
+            names = list(_PYV)
+            # 先只取「分类清单」（1 个小请求/源），尽快让 Emby 视图出齐 10 个 py 库
+            for n in names:
                 try:
-                    _py_list_items("pyv:%s:%s" % (n, tid), 0, 50, "")
+                    _py_view_classes_fetch(n)
                 except Exception:
                     pass
+                time.sleep(0.3)
+            # 再预取每个视图首页（进 900s 分类缓存，点开秒开）
+            for n in names:
+                for c in _py_view_classes(n):
+                    tid = str(c.get("type_id"))
+                    try:
+                        _py_list_items("pyv:%s:%s" % (n, tid), 0, 50, "")
+                    except Exception:
+                        pass
+        except Exception as exc:
+            print("[host] py warm: %s" % exc)
+        finally:
+            _PYWARM_RUNNING = False
     threading.Thread(target=_run, daemon=True).start()
 
 def _py_views_all() -> List[Dict[str, Any]]:
@@ -2472,34 +2574,69 @@ def _py_views_all() -> List[Dict[str, Any]]:
             })
     return out
 
+PYV_CLASSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pyv_classes.json")
+_PYV_CLASSES_DISK: Dict[str, Any] = {}
+
+def _py_classes_disk_read() -> None:
+    try:
+        if os.path.isfile(PYV_CLASSES_FILE):
+            d = json.load(open(PYV_CLASSES_FILE, "r", encoding="utf-8"))
+            if isinstance(d, dict):
+                _PYV_CLASSES_DISK.update(d)
+    except Exception:
+        pass
+
+def _py_classes_disk_write() -> None:
+    try:
+        data = {}
+        for k, v in _PYV_CLASSES_DISK.items():
+            data[k] = v
+        tmp = PYV_CLASSES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, PYV_CLASSES_FILE)
+    except Exception:
+        pass
+
 def _py_view_classes(name: str) -> List[Dict[str, Any]]:
-    global _PYWARMED
-    if time.time() - _PYWARMED >= 120:
-        _py_warm()
-        _PYWARMED = time.time()
+    """只读缓存（内存 → 磁盘），绝不阻塞在网络上；缺缓存就唤醒后台预热。"""
     key = "cls:" + name
     now = time.time()
     with _PYV_LOCK:
         hit = _PYV_CACHE.get(key)
-        if hit and (now - hit[0]) < 6 * 3600:
-            return hit[1]
+    if hit and (now - hit[0]) < 6 * 3600:
+        return hit[1]
+    d = _PYV_CLASSES_DISK.get(name)
+    if isinstance(d, dict):
+        cls = d.get("classes") or []
+        ts = float(d.get("ts") or 0)
+        with _PYV_LOCK:
+            _PYV_CACHE[key] = (ts or now, cls)
+        if now - ts >= 6 * 3600:
+            _py_warm()
+        return cls
+    _py_warm()
+    return []
+
+def _py_view_classes_fetch(name: str) -> List[Dict[str, Any]]:
+    """真正去爬（只在预热线程里调用）。"""
     sp = _py_spider(name)
     cls: List[Dict[str, Any]] = []
     if sp:
         with _PYSPI_SEM:
             try:
                 r = sp.homeContent(False)
-                # 只收点播类；__lv_* 是直播（央视/卫视/地方台），Emby 库装不下直播
                 cls = [c for c in (r.get("class") or [])
                        if isinstance(c, dict) and c.get("type_id") is not None
                        and "__lv_" not in str(c.get("type_id"))]
             except Exception as exc:
                 print("[host] py views %s: %s" % (name, exc))
-    with _PYV_LOCK:
-        _PYV_CACHE[key] = (now, cls)
-        if len(_PYV_CACHE) > 500:
-            for k in list(_PYV_CACHE)[:100]:
-                _PYV_CACHE.pop(k, None)
+    if cls:
+        now = time.time()
+        with _PYV_LOCK:
+            _PYV_CACHE["cls:" + name] = (now, cls)
+        _PYV_CLASSES_DISK[name] = {"ts": now, "classes": cls}
+        _py_classes_disk_write()
     return cls
 
 def _py_item_obj(name: str, vod: Dict[str, Any], vid: str) -> Dict[str, Any]:
@@ -3412,6 +3549,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     # 后台预热 spider jar（第一次请求 /spider.jar 时就不用等下载）
     threading.Thread(target=get_spider_jar, daemon=True).start()
     threading.Thread(target=_warm_loop, daemon=True).start()
+    # py 源：先读磁盘上的视图分类（上次跑过的），启动 8s 后后台预热
+    try:
+        _py_classes_disk_read()
+    except Exception:
+        pass
+    def _py_boot_warm():
+        time.sleep(3)
+        try:
+            _py_warm()
+        except Exception:
+            pass
+    threading.Thread(target=_py_boot_warm, daemon=True).start()
 
     print("=" * 62)
     print("MediaHub 资源库 · 本地宿主已启动（爬虫: %s）" % type(SPIDER).__name__)
