@@ -2680,9 +2680,23 @@ def _py_warm() -> None:
                 for c in _py_view_classes(n):
                     tid = str(c.get("type_id"))
                     try:
-                        _py_list_items("pyv:%s:%s" % (n, tid), 0, 50, "")
+                        items, _total = _py_list_items("pyv:%s:%s" % (n, tid), 0, 50, "")
                     except Exception:
-                        pass
+                        items = []
+                    # 囤 15 条详情进磁盘缓存（上游健康时 0.2s/条；挂了则自动跳过，不影响首页）
+                    _fails = 0
+                    for it in items[:15]:
+                        iid = str(it.get("Id") or "")
+                        if iid.startswith("pyi:%s:" % n):
+                            try:
+                                if _py_detail(n, iid.split(":")[2], wait=8.0):
+                                    _fails = 0
+                                else:
+                                    _fails += 1
+                            except Exception:
+                                _fails += 1
+                            if _fails >= 3:   # 上游挂了：别干等，留给 stale 兜底
+                                break
         except Exception as exc:
             print("[host] py warm: %s" % exc)
         finally:
@@ -2708,6 +2722,42 @@ def _py_views_all() -> List[Dict[str, Any]]:
     return out
 
 PYV_CLASSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pyv_classes.json")
+
+# ---- py 源详情磁盘缓存（上游慢/挂时兜底：爆米花点开过的条目 0ms 出详情）----
+PY_DET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".py_details.json")
+_PY_DET_MEM: Dict[str, Any] = {}          # key -> (ts, vod_or_None)
+_PY_DET_FAIL_TTL = 60.0
+_PY_DET_OK_TTL = 6.0 * 3600.0
+
+
+def _py_det_load() -> None:
+    global PY_DET_FILE
+    PY_DET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".py_details.json")
+    try:
+        if os.path.isfile(PY_DET_FILE):
+            d = json.load(open(PY_DET_FILE, "r", encoding="utf-8"))
+            _PY_DET_MEM.update(d)
+    except Exception:
+        pass
+
+
+def _py_det_save(force_key: str = "") -> None:
+    try:
+        now = time.time()
+        keep = {k: v for k, v in list(_PY_DET_MEM.items())
+                if (v[1] and (now - v[0]) < _PY_DET_OK_TTL)
+                or (not v[1] and (now - v[0]) < _PY_DET_FAIL_TTL)}
+        if not keep:
+            return
+        tmp = PY_DET_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(keep, fh, ensure_ascii=False)
+        os.replace(tmp, PY_DET_FILE)
+    except Exception:
+        pass
+
+
+_py_det_load()
 
 # ---- Emby 详情磁盘缓存（webdav 挂掉时兜底：点开过的条目仍能出详情/播放）----
 _EMBY_DET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emby_details.json")
@@ -2890,11 +2940,18 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
 def _py_detail(name: str, vid: str, wait: float = 10.0) -> Optional[Dict[str, Any]]:
     key = "det:" + name + "|" + vid
     now = time.time()
+    # 1) 磁盘缓存优先（上游慢/挂时，点开过的条目 0ms 出详情）
     with _PYV_LOCK:
-        hit = _PYV_CACHE.get(key)
-        # 失败结果( None )只缓存 30 秒：一次上游抖动不能把这条详情锁死 30 分钟
-        if hit and (now - hit[0]) < (1800 if hit[1] else 30):
-            return hit[1]
+        mem = _PY_DET_MEM.get(key)
+        if mem:
+            ttl = _PY_DET_OK_TTL if mem[1] else _PY_DET_FAIL_TTL
+            if (now - mem[0]) < ttl:
+                return mem[1]
+            # 过期但有旧成功值：直接回旧值（不重新打上游；播放直链会随 302 实时解析）
+            if mem[1]:
+                return mem[1]
+    stale = mem[1] if (mem and mem[1]) else None        # 失败时的兜底
+    stale_ts = mem[0] if (mem and mem[1]) else 0.0      # 旧成功的时间戳
     sp = _py_spider(name)
     vod: Optional[Dict[str, Any]] = None
     if sp:
@@ -2906,20 +2963,9 @@ def _py_detail(name: str, vid: str, wait: float = 10.0) -> Optional[Dict[str, An
                 if lst:
                     vod = lst[0]
             except Exception as exc:
-                # 只有网络异常才重试一次；查无此片(空结果)不重试，避免冷启动叠到 20s
+                # 网络异常不二次重试：上游挂时一次超时（~35s）后直接走 stale 兜底，
+                # 避免爆米花/预热被 70s+ 的请求堵死
                 print("[host] py detail %s|%s: %s" % (name, vid, exc))
-                time.sleep(0.3)
-                _s2 = _py_net(name, wait)
-                if _s2 is not None:
-                    try:
-                        d2 = sp.detailContent([vid]) or {}
-                        lst2 = d2.get("list") or []
-                        if lst2:
-                            vod = lst2[0]
-                    except Exception as exc2:
-                        print("[host] py detail %s|%s retry: %s" % (name, vid, exc2))
-                    finally:
-                        _py_net_done(_s2)
             finally:
                 _py_net_done(_s)
     with _PYV_LOCK:
@@ -2927,7 +2973,18 @@ def _py_detail(name: str, vid: str, wait: float = 10.0) -> Optional[Dict[str, An
         if len(_PYV_CACHE) > 400:
             for k in list(_PYV_CACHE)[:100]:
                 _PYV_CACHE.pop(k, None)
-    return vod
+        # 2) 写内存+磁盘详情缓存（成功 6h 有效；失败 60s 内不再打上游）
+        if vod:
+            _PY_DET_MEM[key] = (now, vod)
+        elif stale:
+            _PY_DET_MEM[key] = (stale_ts, stale)   # 保留旧成功时间戳，继续兜底
+        else:
+            _PY_DET_MEM[key] = (now, None)
+    _py_det_save(force_key=key)
+    if vod:
+        return vod
+    # 3) 上游失败但有过成功缓存 → 回旧值兜底（爆米花仍能出数据）
+    return stale or None
 
 def _py_resolve(name: str, vod: Dict[str, Any], ep: Dict[str, Any]) -> str:
     raw = str(ep.get("url") or "")
