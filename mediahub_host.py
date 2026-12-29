@@ -1766,19 +1766,55 @@ def _emby_year(vod: Dict[str, Any]) -> int:
 
 
 def _emby_vod_detail(vod_id: str) -> Optional[Dict[str, Any]]:
+    # 1) 先看本地详情缓存（成功 1h；失败 30s；上游挂时宁可回最后已知值也不判没数据）
+    now = time.time()
+    with _EMBY_DET_LOCK:
+        hit = _EMBY_DET_CACHE.get(vod_id)
+    if hit:
+        ts, val = hit
+        ok_ttl = 3600.0 if val else 30.0
+        if val and (now - ts) < ok_ttl:
+            return val                       # 近期成功 → 秒回，不打上游
+        if not val and (now - ts) < 30:
+            return None                       # 近期失败 → 别立刻再打上游
+    # 2) 快速查上游（单试、超时 8s；失败不阻塞太久）
+    vod = None
     try:
-        # Emby 详情不解析 dav 直链（否则一条剧集要 4–20 秒）；播放时再解析
+        cfg = getattr(SPIDER, "config", None)
+        if cfg is not None and hasattr(cfg, "set"):
+            cfg.set("retry", "timeout", value=8); cfg.set("retry", "max_retries", value=1)
         setattr(SPIDER, "_emby_no_inline", True)
         try:
             data = handle_vod({"ac": ["detail"], "ids": [vod_id]}, "{BASE}")
         finally:
             setattr(SPIDER, "_emby_no_inline", False)
+        lst = data.get("list") or []
+        if lst and isinstance(lst[0], dict):
+            vod = lst[0]
     except Exception:
-        return None
-    lst = data.get("list") or []
-    if not lst or not isinstance(lst[0], dict):
-        return None
-    return lst[0]
+        vod = None
+    # 3) 写缓存：成功存(1h)；失败存 30s。上游失败但有过成功值 → 保留旧值兜底
+    need_save = False
+    with _EMBY_DET_LOCK:
+        if vod:
+            _EMBY_DET_CACHE[vod_id] = (now, vod)
+            need_save = True
+        else:
+            prev = _EMBY_DET_CACHE.get(vod_id)
+            if prev and prev[1]:
+                # 上游此刻挂了，但缓存里有最后成功的详情 → 直接兜底返回（爆米花仍能出数据）
+                _EMBY_DET_CACHE[vod_id] = prev
+                with _EMBY_DET_LOCK:
+                    return _EMBY_DET_CACHE[vod_id][1]
+            # 没有可用旧值才记"失败"(30s 内不再打上游)
+            _EMBY_DET_CACHE[vod_id] = (now, None)
+            need_save = True
+            if len(_EMBY_DET_CACHE) > 1000:
+                for k in list(_EMBY_DET_CACHE)[:300]:
+                    _EMBY_DET_CACHE.pop(k, None)
+    if need_save:
+        _emby_det_save()
+    return vod
 
 
 def _emby_episodes_from_vod(vod: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2599,6 +2635,26 @@ def _py_spider(name: str):
 _PYWARM_LOCK = threading.Lock()
 _PYWARM_RUNNING = False
 
+def _warm_details() -> None:
+    """webdav 正常时后台把各库首页条目详情填进 _EMBY_DET_CACHE，挂了也能兜底。"""
+    time.sleep(6)
+    classes = get_classes()
+    for c in classes:
+        tid = str(c.get("type_id") or "")
+        if not tid:
+            continue
+        try:
+            data = handle_vod({"ac": ["videolist"], "t": [tid], "pg": ["1"]}, "{BASE}")
+        except Exception:
+            continue
+        for vod in (data.get("list") or [])[:15]:
+            if isinstance(vod, dict):
+                try:
+                    _emby_vod_detail(str(vod.get("vod_id") or ""))
+                except Exception:
+                    pass
+        time.sleep(0.5)
+
 def _py_warm() -> None:
     """后台预热：加载 spider → 取各视图分类（落盘）→ 预取每个视图首页（进 900s 分类缓存）。"""
     global _PYWARM_RUNNING, _PYWARMED
@@ -2652,6 +2708,30 @@ def _py_views_all() -> List[Dict[str, Any]]:
     return out
 
 PYV_CLASSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pyv_classes.json")
+
+# ---- Emby 详情磁盘缓存（webdav 挂掉时兜底：点开过的条目仍能出详情/播放）----
+_EMBY_DET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".emby_details.json")
+_EMBY_DET_CACHE: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}   # vid -> (ts, vod|None)
+_EMBY_DET_LOCK = threading.Lock()
+def _emby_det_load() -> None:
+    global _EMBY_DET_CACHE
+    try:
+        if os.path.isfile(_EMBY_DET_FILE):
+            d = json.load(open(_EMBY_DET_FILE, "r", encoding="utf-8"))
+            _EMBY_DET_CACHE = {k: (float(v[0]), v[1]) for k, v in d.items()}
+            print("[host] emby detail cache loaded: %d" % len(_EMBY_DET_CACHE))
+    except Exception as exc:
+        print("[host] emby detail cache load fail: %s" % exc)
+def _emby_det_save() -> None:
+    try:
+        with _EMBY_DET_LOCK:
+            snap = {k: [v[0], v[1]] for k, v in list(_EMBY_DET_CACHE.items())[-800:]}
+        tmp = _EMBY_DET_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh, ensure_ascii=False)
+        os.replace(tmp, _EMBY_DET_FILE)
+    except Exception as exc:
+        print("[host] emby detail cache save fail: %s" % exc)
 _PYV_CLASSES_DISK: Dict[str, Any] = {}
 
 def _py_classes_disk_read() -> None:
@@ -3677,10 +3757,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         _py_classes_disk_read()
     except Exception:
         pass
+    try:
+        _emby_det_load()
+    except Exception:
+        pass
     def _py_boot_warm():
         time.sleep(3)
         try:
             _py_warm()
+        except Exception:
+            pass
+        try:
+            _warm_details()
         except Exception:
             pass
     threading.Thread(target=_py_boot_warm, daemon=True).start()
