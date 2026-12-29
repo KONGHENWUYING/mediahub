@@ -2818,21 +2818,30 @@ def _py_detail(name: str, vid: str, wait: float = 10.0) -> Optional[Dict[str, An
     sp = _py_spider(name)
     vod: Optional[Dict[str, Any]] = None
     if sp:
-        for attempt in (1, 2):
-            _s = _py_net(name, wait)
-            if _s is None:
-                break
+        _s = _py_net(name, wait)
+        if _s is not None:
             try:
                 d = sp.detailContent([vid]) or {}
                 lst = d.get("list") or []
                 if lst:
                     vod = lst[0]
-                    break
             except Exception as exc:
-                print("[host] py detail %s|%s try%d: %s" % (name, vid, attempt, exc))
+                # 只有网络异常才重试一次；查无此片(空结果)不重试，避免冷启动叠到 20s
+                print("[host] py detail %s|%s: %s" % (name, vid, exc))
+                time.sleep(0.3)
+                _s2 = _py_net(name, wait)
+                if _s2 is not None:
+                    try:
+                        d2 = sp.detailContent([vid]) or {}
+                        lst2 = d2.get("list") or []
+                        if lst2:
+                            vod = lst2[0]
+                    except Exception as exc2:
+                        print("[host] py detail %s|%s retry: %s" % (name, vid, exc2))
+                    finally:
+                        _py_net_done(_s2)
             finally:
                 _py_net_done(_s)
-            time.sleep(0.4)
     with _PYV_LOCK:
         _PYV_CACHE[key] = (now, vod)
         if len(_PYV_CACHE) > 400:
@@ -2994,13 +3003,13 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     vod = _py_detail(name, vid)
     eps = _emby_episodes_from_vod(vod) if vod else []
     lines = _py_lines(vod)
-    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1   # 双线路单片（幕启星河电影）
-    if multi_line_movie:
-        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:4])]
-    elif len(eps) <= 50:
-        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps)]
+    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1   # 多线路单片（幕启星河电影）
+    if multi_line_movie or len(eps) <= 8:
+        # 电影 / 短片（线路或集数少）：解析全部（封顶 8 条），客户端直接选线路播
+        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:8])]
     else:
-        # 真剧集（一条线路几十集）：不预解析，客户端进季/集（pye:）后按集解析
+        # 真剧集（>8 集）：绝不预解析 20+ 集（那会串行打上游 60s+，爆米花直接超时）。
+        # 立即返回 NoMediaError，客户端钻进季/集（pye:）后按单集解析，毫秒级。
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
     srcs = [x for x in srcs if x.get("Path")]
     return {"MediaSources": srcs,
@@ -3044,15 +3053,15 @@ def _py_image(item_id: str, base: str, qs: Dict[str, List[str]]) -> Tuple[str, A
                 pic = _EMBY_PIC.get("pyi:%s:%s" % (pp2[1], pp2[2]), "")
     if not pic:
         pp = item_id.split(":")
-        if len(pp) >= 3:
-            # 只肯等 0.4s：爆米花并发拉海报时，不能因为上游慢把图片请求都堵死
-            vod = _py_detail(pp[1], pp[2], wait=0.4)
-            pic = str((vod or {}).get("vod_pic") or "")
-            if pic:
-                with _EMBY_PIC_LOCK:
-                    _EMBY_PIC["pyi:%s:%s" % (pp[1], pp[2])] = pic
+        vod = _py_detail(pp[1], pp[2], wait=0.4) if len(pp) >= 3 else None
+        pic = str((vod or {}).get("vod_pic") or "")
+        if pic:
+            with _EMBY_PIC_LOCK:
+                _EMBY_PIC["pyi:%s:%s" % (pp[1], pp[2])] = pic
     if not pic:
-        return ("status", None, 404)
+        # 无海报：302 到占位封面（/cover.png?t=名称），避免 404 让客户端判"没数据"
+        nm = str(((vod or {}) if isinstance(vod, dict) else {}).get("vod_name") or item_id.split(":")[-1])
+        return ("redirect", base + "/cover.png?t=" + urllib.parse.quote(str(nm), safe=""), 302)
     if pic.startswith("{BASE}"):
         pic = pic.replace("{BASE}", base)
     data, ctype = _fetch_image(pic)
