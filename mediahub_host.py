@@ -2164,6 +2164,71 @@ def _emby_route_prefix(path: str) -> bool:
     return False
 
 
+_M3U8_CACHE: Dict[str, Tuple[float, bytes]] = {}
+
+
+def _m3u8_proxy(url: str, base: str) -> Optional[bytes]:
+    """http 明文 m3u8 → 由宿主(https)吐出改好的 playlist。
+    - 子播放列表 / 分片若是 http 明文 → 改成走本宿主 /emby/m3u8?u=<url>（文本代理，几 KB）
+    - https 的分片原样保留（绝大多数分片是 https CDN）"""
+    now = time.time()
+    hit = _M3U8_CACHE.get(url)
+    if hit and (now - hit[0]) < 120:
+        return hit[1]
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _DOUBAN_UA})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            txt = r.read(2 * 1024 * 1024).decode("utf-8", "ignore")
+    except Exception as exc:
+        print("[host] m3u8 取回失败 %s: %s" % (url[:60], exc))
+        if hit:
+            return hit[1]
+        return None
+    if "#EXTM3U" not in txt[:200]:
+        print("[host] m3u8 内容异常 %s: %s" % (url[:60], txt[:80].replace("\n", " ")))
+        if hit:
+            return hit[1]
+        return None
+
+    def _wrap(u: str) -> str:
+        """http 的改成走本宿主代理；https 原样"""
+        if u.startswith("http://"):
+            return base.rstrip("/") + "/emby/m3u8?u=" + urllib.parse.quote(u, safe="")
+        return u
+
+    out = []
+    for ln in txt.splitlines():
+        st = ln.strip()
+        if not st:
+            out.append(ln)
+            continue
+        if st.startswith("#"):
+            def _fix(m):
+                u = m.group(1)
+                if not u.startswith("http"):
+                    u = urllib.parse.urljoin(url, u)
+                return 'URI="%s"' % _wrap(u)
+            out.append(re.sub(r'URI="([^"]+)"', _fix, ln))
+            continue
+        if not st.startswith("http"):
+            st = urllib.parse.urljoin(url, st)
+        out.append(_wrap(st))
+    data = ("\n".join(out) + "\n").encode("utf-8")
+    if len(_M3U8_CACHE) > 200:
+        _M3U8_CACHE.clear()
+    _M3U8_CACHE[url] = (now, data)
+    return data
+
+def _stream_reply(url: str, base: str = "") -> Tuple[str, Any, int]:
+    """统一的 stream 响应：http 明文 m3u8 → 200 文本（https 宿主代理）；其余 → 302。"""
+    if not url:
+        return ("json", {"error": "no url"}, 404)
+    if url.startswith("http://") and "m3u8" in url.lower():
+        data = _m3u8_proxy(url, base or "https://mediahub-sg-9jyy.onrender.com")
+        if data:
+            return ("m3u8", data, 200)
+    return ("redirect", url, 302)
+
 def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes, base: str) -> Tuple[str, Any, int]:
     """返回 (kind, payload, status)：kind = json / redirect / status"""
     method = (method or "GET").upper()
@@ -2181,6 +2246,16 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
         return ("json", {}, 200)
     if p.startswith("/System/") or p.startswith("/Branding/") or p.startswith("/Notifications"):
         return ("json", {}, 200)
+
+    # ---- m3u8 文本代理（http 明文子播放列表 → https）----
+    if p == "/m3u8" or p.startswith("/m3u8?"):
+        u = _first(qs, "u", default="")
+        if not u.startswith("http"):
+            return ("json", {"error": "bad u"}, 400)
+        data = _m3u8_proxy(u, base)
+        if data:
+            return ("m3u8", data, 200)
+        return ("json", {"error": "m3u8 fetch fail"}, 502)
 
     # ---- UserViews（部分客户端拿媒体库列表用这个，等价 /Users/{id}/Views）----
     if p == "/UserViews" or p.startswith("/UserViews/") or p == "/Users/UserViews":
@@ -2292,10 +2367,7 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
         if rest.startswith("Images/"):
             return _emby_image(iid, qs, base)
         if rest == "stream" or rest.startswith("stream"):
-            url = _emby_stream_url(iid, base)
-            if not url:
-                return ("json", {"error": "no url"}, 404)
-            return ("redirect", url, 302)
+            return _stream_reply(_emby_stream_url(iid, base), base)
         if rest == "":
             d = _emby_item_detail(iid, base)
             if d is None:
@@ -2307,10 +2379,7 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if parts and parts[0] == "Videos":
         iid = parts[1] if len(parts) > 1 else ""
         if "stream" in "/".join(parts[2:]) or (len(parts) >= 3 and "stream" in parts[2]):
-            url = _emby_stream_url(iid, base)
-            if not url:
-                return ("json", {"error": "no url"}, 404)
-            return ("redirect", url, 302)
+            return _stream_reply(_emby_stream_url(iid, base), base)
         return ("json", {}, 200)
 
     # ---- 剧集 ----
@@ -2606,6 +2675,7 @@ _PY_TID_SERIES = {"yezi4k": {"3_21": True, "4_20": False, "5_23": True, "6_22": 
 _PYSPI: Dict[str, Any] = {}
 _PYSPI_LOCK = threading.Lock()
 _PYV_CACHE: Dict[str, Tuple[float, Any]] = {}
+_PY_PREF_LINE: Dict[str, int] = {}        # "name|vid" -> 最近一次解析成功的线路(season)
 _PYV_LOCK = threading.Lock()
 _PYSPI_SEM = threading.BoundedSemaphore(2)
 _PYSPI_SEMS: Dict[str, Any] = {}
@@ -2769,7 +2839,8 @@ def _py_views_all() -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for n in _PYV:
         for c in _py_view_classes(n):
-            ct = "movies" if str(c.get("type_name")) in ("电影", "短剧") else "tvshows"
+            # CollectionType 必须和条目 Type 一致：只有「电影」库是 movies，其余（剧集/动漫/综艺/短剧）都是 tvshows
+            ct = "movies" if str(c.get("type_name")) == "电影" else "tvshows"
             out.append({
                 "Name": "%s · %s" % (_PYV[n], str(c.get("type_name") or c.get("type_id"))),
                 "Id": "pyv:%s:%s" % (n, c.get("type_id")),
@@ -3132,14 +3203,16 @@ def _py_ep_parts(item_id: str) -> Tuple[str, str, int]:
     p = item_id.split(":")
     return p[1], p[2], int(p[3]) if len(p) > 3 else 0
 
-def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str) -> Dict[str, Any]:
-    name = item_id.split(":")[1] if item_id.count(":") >= 2 else ""
-    vid = item_id.split(":")[2] if item_id.count(":") >= 3 else ""
+def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str,
+                     fallback: bool = True) -> Dict[str, Any]:
+    _pp = item_id.split(":")
+    name = _pp[1] if len(_pp) >= 2 else ""
+    vid = _pp[2] if len(_pp) >= 3 else ""     # "pyi:<name>:<vid>" 只有 2 个冒号 → 必须用 len>=3 判断
     url = ""
     vodc = _py_detail(name, vid) or {}
     froms = str(vodc.get("vod_play_from") or "").split("$$$")
     url = _py_resolve_ep(name, vid, ep, froms)          # 本线解析（带 CDN 存活校验）
-    if not url:
+    if not url and fallback:
         url = _py_resolve_stream(name, vid, number)      # 死线 → 换线兜底
     ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").lower() or "mkv"
     msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
@@ -3235,8 +3308,19 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     lines = _py_lines(vod)
     multi_line_movie = len(lines) > 1 and max(lines.values()) <= 2   # 多线路单片
     if multi_line_movie or len(eps) <= 8:
-        # 电影 / 短片（线路或集数少）：解析全部（封顶 12 条），客户端直接选线路播
-        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:12])]
+        # 电影 / 短片：逐线路解析，凑够 4 个能播的就停（不再每条都跑换线兜底，省时间）
+        srcs = []
+        for i, e in enumerate(eps[:12]):
+            s1 = _py_media_source(e, i, item_id, base, fallback=False)
+            if s1.get("Path"):
+                srcs.append(s1)
+            if len(srcs) >= 4:
+                break
+        if not srcs:
+            # 一条都没解出来 → 换线兜底解析第一次
+            s1 = _py_media_source(eps[0], 0, item_id, base, fallback=True)
+            if s1.get("Path"):
+                srcs.append(s1)
     else:
         # 真剧集（>8 集）：绝不预解析 20+ 集（那会串行打上游 60s+，爆米花直接超时）。
         # 立即返回 NoMediaError，客户端钻进季/集（pye:）后按单集解析，毫秒级。
@@ -3302,8 +3386,10 @@ def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> 
     now = time.time()
     with _PYV_LOCK:
         hit = _PYV_CACHE.get(key)
-        if hit and (now - hit[0]) < 600:
-            return str(hit[1] or "")
+        if hit:
+            # 成功值缓存 600s；空值(死线)只缓存 90s，避免一直重试死线
+            if (now - hit[0]) < (600 if hit[1] else 90):
+                return str(hit[1] or "")
     sp = _py_spider(name)
     if not sp:
         return ""
@@ -3318,15 +3404,18 @@ def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> 
         u = ""
     finally:
         _py_net_done(_s)
-    if u and not _url_live(u):
+    if u and ("token=" in u or "/pan" in u):
+        pass            # 令牌型链接：每访问一次耗一次配额 → 不预探测，直接交给播放器
+    elif u and not _url_live(u):
         u = ""          # 死线（返回 HTML 的错误页）→ 当空，交给上层换线
-    if u:
-        with _PYV_LOCK:
-            _PYV_CACHE[key] = (now, u)
+    with _PYV_LOCK:
+        _PYV_CACHE[key] = (now, u)
+        if u:
+            _PY_PREF_LINE["%s|%s" % (name, vid)] = snum
     return u
 
 def _py_resolve_stream(name: str, vid: str, ep_index: int) -> str:
-    """换线兜底解析：先本线，再同集的其他线，再任一线；直到拿到活着（真 m3u8/视频）的直链。"""
+    """换线兜底：优先「上次成功的线路」，其次同集其他线路，再任一线；2 路并行探测。"""
     vod = _py_detail(name, vid)
     if not vod:
         return ""
@@ -3336,17 +3425,45 @@ def _py_resolve_stream(name: str, vid: str, ep_index: int) -> str:
     froms = str(vod.get("vod_play_from") or "").split("$$$")
     target = ep_index % max(1, len(eps))
     want_ei = int(eps[target].get("index") or 1)
-    cand = [eps[target]]
-    for e in eps:
-        if e is not cand[0] and int(e.get("index") or 0) == want_ei:
+    with _PYV_LOCK:
+        pref = int(_PY_PREF_LINE.get("%s|%s" % (name, vid)) or 0)
+
+    cand: List[Dict[str, Any]] = []
+
+    def _add(e):
+        if e is not None and e not in cand:
             cand.append(e)
+
+    if pref:
+        for e in eps:
+            if int(e.get("season") or 1) == pref and int(e.get("index") or 0) == want_ei:
+                _add(e)
+                break
+    _add(eps[target])
     for e in eps:
-        if e not in cand:
-            cand.append(e)
-    for e in cand[:8]:
-        u = _py_resolve_ep(name, vid, e, froms)
-        if u:
-            return u
+        if int(e.get("index") or 0) == want_ei:
+            _add(e)
+    for e in eps:
+        _add(e)
+    cand = cand[:6]
+
+    # 2 路并行（和 _py_net 的每源 2 并发名额一致）；谁先解出活链就用谁
+    try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        ex = ThreadPoolExecutor(max_workers=2)
+        try:
+            futs = [ex.submit(_py_resolve_ep, name, vid, e, froms) for e in cand]
+            for f in as_completed(futs):
+                try:
+                    u = f.result()
+                except Exception:
+                    u = ""
+                if u:
+                    return u
+        finally:
+            ex.shutdown(wait=False)
+    except Exception as exc:
+        print("[host] py resolve pool: %s" % exc)
     return ""
 
 def _py_stream_url(item_id: str, base: str) -> str:
@@ -3685,6 +3802,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif _kind == "bytes":
                     _b, _ct = _payload
                     self._send(_b, _ct, max_age=86400 * 7)
+                elif _kind == "m3u8":
+                    _body = _payload if isinstance(_payload, (bytes, bytearray)) else str(_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(_body)))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(_body)
                 elif _kind == "redirect":
                     self.send_response(302)
                     self.send_header("Location", str(_payload))
