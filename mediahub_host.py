@@ -1939,9 +1939,17 @@ def _emby_item(vod: Dict[str, Any], series: bool) -> Dict[str, Any]:
     }
 
 
+_SERIES_HINT_RE = re.compile(
+    r"(第\s*[0-9一二三四五六七八九十]{1,4}\s*季|第\s*\d+\s*[集话期]|更新至|集全|完结"
+    r"|会员看全集|共\s*\d+\s*[集话]|全\s*\d+\s*[集话]|连载)")
+_ONE_EP_RE = re.compile(r"全\s*1\s*[集话]")
+
+
 def _emby_looks_series(vod: Dict[str, Any]) -> bool:
     s = "%s %s" % (str(vod.get("vod_name") or ""), str(vod.get("vod_remarks") or ""))
-    return bool(re.search(r"(第.{1,4}季|全\s*\d+\s*集|更新至|第\d+集|集全)", s))
+    if _ONE_EP_RE.search(s):
+        return False              # 「全1集」是单片，不是剧集
+    return bool(_SERIES_HINT_RE.search(s))
 
 
 def _emby_episodes(vod_id: str) -> List[Dict[str, Any]]:
@@ -2593,6 +2601,8 @@ def build_py_config(host_header: str, proto: str = "http") -> Dict[str, Any]:
 # 把 py 源作为 Emby 虚拟库接入：浏览走它们分类/搜索，播放用 playerContent
 # 解出的直链 302（不经过 Render 代理）。所有结果带短 TTL 缓存，py 工作最多 2 线程并发。
 _PYV = {"yezi4k": "椰子4K"}
+# 库级类型提示：该分类库里的条目统一当 剧集(True)/电影(False)；没列的库仍用 remarks 规则判断
+_PY_TID_SERIES = {"yezi4k": {"3_21": True, "4_20": False, "5_23": True, "6_22": True, "7_24": True}}
 _PYSPI: Dict[str, Any] = {}
 _PYSPI_LOCK = threading.Lock()
 _PYV_CACHE: Dict[str, Tuple[float, Any]] = {}
@@ -3027,9 +3037,13 @@ def _py_list_items(parent_id: str, start: int, limit: int, wd: str) -> Tuple[Lis
         if lst:
             _py_list_save(key, (lst, pcount))
     total = pcount * spg if lst else 0   # 没取到数据就别报假 total
+    _hint = _PY_TID_SERIES.get(name, {}).get(str(tid))
     out = []
     for v in lst:
         d = _py_item_obj(name, v, str(v.get("vod_id") or ""))
+        if _hint is not None:
+            d["Type"] = "Series" if _hint else "Movie"
+            d["IsFolder"] = bool(_hint)
         out.append(d)
     return out, total
 
@@ -3121,36 +3135,12 @@ def _py_ep_parts(item_id: str) -> Tuple[str, str, int]:
 def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str) -> Dict[str, Any]:
     name = item_id.split(":")[1] if item_id.count(":") >= 2 else ""
     vid = item_id.split(":")[2] if item_id.count(":") >= 3 else ""
-    sp = _py_spider(name)
     url = ""
-    if sp:
-        vodc = _py_detail(name, vid) or {}
-        fl = str(vodc.get("vod_play_from") or "").split("$$$")[0]
-        r0 = str(ep.get("url") or "")
-        key = "url:%s|%s|ep%s" % (name, vid, ep.get("index", number))
-        now = time.time()
-        with _PYV_LOCK:
-            hit = _PYV_CACHE.get(key)
-            if hit and (now - hit[0]) < 600:
-                url = hit[1]
-            else:
-                url = ""
-        if not url:
-            if r0.startswith("http"):
-                url = r0
-            else:
-                _s = _py_net(name, 12)
-                if _s is not None:
-                    try:
-                        pr = sp.playerContent(fl, r0, None) or {}
-                        url = str(pr.get("url") or "")
-                    except Exception:
-                        url = ""
-                    finally:
-                        _py_net_done(_s)
-                if url:
-                    with _PYV_LOCK:
-                        _PYV_CACHE[key] = (now, url)
+    vodc = _py_detail(name, vid) or {}
+    froms = str(vodc.get("vod_play_from") or "").split("$$$")
+    url = _py_resolve_ep(name, vid, ep, froms)          # 本线解析（带 CDN 存活校验）
+    if not url:
+        url = _py_resolve_stream(name, vid, number)      # 死线 → 换线兜底
     ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").lower() or "mkv"
     msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
     return {
@@ -3195,8 +3185,12 @@ def _py_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
     item = _py_item_obj(name, vod, vid)
     item["Overview"] = str(vod.get("vod_content") or vod.get("vod_remarks") or "")
     lines = _py_lines(vod)
-    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1
+    # 「多线路单片」：线路>1 且每条线路最多 2 集（有的是 正片+彩蛋）→ 当电影，不按季展示
+    multi_line_movie = len(lines) > 1 and max(lines.values()) <= 2
     item["Series"] = (not multi_line_movie) and len(eps) > 1
+    # 详情里的 Type 按真实集数判定（和列表的库级提示保持同一口径）
+    item["Type"] = "Series" if item["Series"] else "Movie"
+    item["IsFolder"] = bool(item["Series"])
     if multi_line_movie or len(eps) <= 1:
         # 单片（含多线路）：直接给 MediaSources，不按季展示
         if eps:
@@ -3239,15 +3233,22 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
     eps = _emby_episodes_from_vod(vod)
     lines = _py_lines(vod)
-    multi_line_movie = len(lines) > 1 and max(lines.values()) == 1   # 多线路单片
+    multi_line_movie = len(lines) > 1 and max(lines.values()) <= 2   # 多线路单片
     if multi_line_movie or len(eps) <= 8:
-        # 电影 / 短片（线路或集数少）：解析全部（封顶 8 条），客户端直接选线路播
-        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:8])]
+        # 电影 / 短片（线路或集数少）：解析全部（封顶 12 条），客户端直接选线路播
+        srcs = [_py_media_source(e, i, item_id, base) for i, e in enumerate(eps[:12])]
     else:
         # 真剧集（>8 集）：绝不预解析 20+ 集（那会串行打上游 60s+，爆米花直接超时）。
         # 立即返回 NoMediaError，客户端钻进季/集（pye:）后按单集解析，毫秒级。
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
-    srcs = [x for x in srcs if x.get("Path")]
+    _seen_path = set()
+    srcs2 = []
+    for x in srcs:
+        pth = x.get("Path")
+        if pth and pth not in _seen_path:       # 过滤空 + 按直链去重（多条线解析到同一 URL）
+            _seen_path.add(pth)
+            srcs2.append(x)
+    srcs = srcs2
     return {"MediaSources": srcs,
             "PlaySessionId": "ps-" + hashlib.md5(vid.encode()).hexdigest()[:12],
             "ErrorCode": "Success" if srcs else "NoMediaError"}
@@ -3291,60 +3292,60 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
     return alive
 
 
+def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> str:
+    """解析「这一条线路的这一集」：playerContent + CDN 存活校验；按 season/index 缓存 600s。"""
+    raw = str(e.get("url") or "")
+    if raw.startswith("http"):
+        return raw if _url_live(raw) else ""
+    snum = int(e.get("season") or 1)
+    key = "url:%s|%s|s%d|e%s" % (name, vid, snum, e.get("index"))
+    now = time.time()
+    with _PYV_LOCK:
+        hit = _PYV_CACHE.get(key)
+        if hit and (now - hit[0]) < 600:
+            return str(hit[1] or "")
+    sp = _py_spider(name)
+    if not sp:
+        return ""
+    fl = froms[snum - 1] if 0 < snum <= len(froms) and froms[snum - 1] else (froms[0] if froms else "")
+    _s = _py_net(name, 12)
+    if _s is None:
+        return ""
+    try:
+        pr = sp.playerContent(fl, raw, None) or {}
+        u = str(pr.get("url") or "")
+    except Exception:
+        u = ""
+    finally:
+        _py_net_done(_s)
+    if u and not _url_live(u):
+        u = ""          # 死线（返回 HTML 的错误页）→ 当空，交给上层换线
+    if u:
+        with _PYV_LOCK:
+            _PYV_CACHE[key] = (now, u)
+    return u
+
 def _py_resolve_stream(name: str, vid: str, ep_index: int) -> str:
-    """解析某集(线内第 ep_index 集)的播放直链，自动换线兜底。
-    死线 → 依次试同集的其他线、再任一线，直到解出可用直链。
-    每次 playerContent 受 _py_net 信号量约束(拿不到 12s 就跳过该线)，最坏不会整卡。"""
+    """换线兜底解析：先本线，再同集的其他线，再任一线；直到拿到活着（真 m3u8/视频）的直链。"""
     vod = _py_detail(name, vid)
     if not vod:
         return ""
     eps = _emby_episodes_from_vod(vod)
     if not eps:
         return ""
-    sp = _py_spider(name)
-    if not sp:
-        return ""
     froms = str(vod.get("vod_play_from") or "").split("$$$")
     target = ep_index % max(1, len(eps))
-
-    def resolve_one(e):
-        raw = str(e.get("url") or "")
-        if raw.startswith("http"):
-            return raw if _url_live(raw) else ""
-        snum = int(e.get("season") or 1)
-        fl = froms[snum - 1] if snum - 1 < len(froms) and froms[snum - 1] else (froms[0] if froms else "")
-        _s = _py_net(name, 12)
-        if _s is None:
-            return ""
-        try:
-            pr = sp.playerContent(fl, raw, None) or {}
-            u = str(pr.get("url") or "")
-            # 死线：spider 仍给 URL 但 CDN 已失效（返回 HTML）→ 判空触发换线
-            return u if (u and _url_live(u)) else ""
-        except Exception:
-            return ""
-        finally:
-            _py_net_done(_s)
-
-    cand = [eps[target]]
     want_ei = int(eps[target].get("index") or 1)
+    cand = [eps[target]]
     for e in eps:
-        if e is cand[0]:
-            continue
-        if int(e.get("index") or 0) == want_ei:
+        if e is not cand[0] and int(e.get("index") or 0) == want_ei:
             cand.append(e)
     for e in eps:
         if e not in cand:
             cand.append(e)
-    cand = cand[:6]
-    for e in cand:
-        u = resolve_one(e)
+    for e in cand[:8]:
+        u = _py_resolve_ep(name, vid, e, froms)
         if u:
-            key = "url:%s|%s|ep%s" % (name, vid, int(e.get("index") or 1))
-            now = time.time()
-            with _PYV_LOCK:
-                _PYV_CACHE[key] = (now, u)
-            _py_list_save("url:" + name + "|" + vid + "|ep" + str(int(e.get("index") or 1)), u)
             return u
     return ""
 
@@ -3353,13 +3354,6 @@ def _py_stream_url(item_id: str, base: str) -> str:
         name, vid, num = _py_ep_parts(item_id)
     else:
         name, vid, num = item_id.split(":")[1], item_id.split(":")[2], 0
-    # 先看内存里有没有已解析好的直链(该集任一线)
-    key = "url:%s|%s|ep0" % (name, vid)
-    now = time.time()
-    with _PYV_LOCK:
-        hit = _PYV_CACHE.get("url:%s|%s|ep%s" % (name, vid, num))
-        if hit and (now - hit[0]) < 600:
-            return str(hit[1] or "")
     return _py_resolve_stream(name, vid, num)
 
 def _py_image(item_id: str, base: str, qs: Dict[str, List[str]]) -> Tuple[str, Any, int]:
