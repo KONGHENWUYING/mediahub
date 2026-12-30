@@ -2081,6 +2081,9 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
                   "Type": "CollectionFolder", "CollectionType": v.get("CollectionType", "movies"),
                   "IsFolder": True, "MediaType": "Unknown"} for v in vs]
         return items, len(items)
+    if not parent_id and not wd:
+        # 不带 ParentId 的"全站"请求（部分客户端首页这么拿）：当「最新资源」处理，别回空
+        parent_id = "lib:1"
     if parent_id.startswith("se:"):
         kind, vid, season = _emby_item_id_parts(parent_id)
         vod = _emby_vod_detail(vid)
@@ -2171,6 +2174,11 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if p.startswith("/System/") or p.startswith("/Branding/") or p.startswith("/Notifications"):
         return ("json", {}, 200)
 
+    # ---- UserViews（部分客户端拿媒体库列表用这个，等价 /Users/{id}/Views）----
+    if p == "/UserViews" or p.startswith("/UserViews/") or p == "/Users/UserViews":
+        vs = _emby_views()
+        return ("json", {"Items": vs, "TotalRecordCount": len(vs)}, 200)
+
     # ---- 登录 ----
     if p == "/Users/AuthenticateByName" and method == "POST":
         return ("json", _emby_auth_response(base), 200)
@@ -2249,6 +2257,11 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
         return ("json", {"SearchHints": hints, "TotalRecordCount": total, "StartIndex": 0}, 200)
 
     if parts and parts[0] == "Items":
+        if len(parts) >= 2 and parts[1] in ("Resume", "NextUp"):
+            return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
+        if len(parts) == 2 and parts[1] == "Latest":
+            items, _t = _emby_list_items("lib:1", 0, 24, "", base)
+            return ("json", items, 200)
         if len(parts) == 1:
             parent = _first_ci(qs, "ParentId", "parentId", default="")
             start = _to_int(_first_ci(qs, "StartIndex", "startIndex", default="0"), 0)
@@ -2262,8 +2275,6 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
                 v = _first_ci(qs, k)
                 if v:
                     extra[k] = v
-            if not parent and not wd:
-                return ("json", {"Items": [], "TotalRecordCount": 0}, 200)
             items, total = _emby_list_items(parent, start, limit, wd, base, extra)
             return ("json", {"Items": items, "TotalRecordCount": total, "StartIndex": start}, 200)
         iid = parts[1]
