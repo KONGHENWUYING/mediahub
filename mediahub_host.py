@@ -2074,35 +2074,38 @@ _DAV_PROBE = {"alive": None, "ts": 0.0, "detail": "", "probing": False}
 _DAV_ERR_MSG = "MediaHub 上游（webdav.fucku.top → 123pan CDN）暂无下载权限（403 50002），基础库暂不可播；请改用 免扫4K / 椰子4K 库"
 
 def _dav_probe_once() -> bool:
-    """取基础库代表文件的 1 字节（自动跟随 302，看最终状态码）。"""
+    """取基础库代表文件的 1 字节（自动跟随 302，看最终状态码）。
+    候选必须从本地快照（handle_vod）取，不能走 _emby_list_items —— 上游死时它被「隐藏」门禁拦空，
+    再回退到写死的 id 会探到免扫4K（okemby）上而误判 alive。"""
     import urllib.request, urllib.error
-    cands = []
-    for pid in ("lib:2", "lib:5"):
+    vids = []
+    for tid in ("2", "5", "1"):
         try:
-            items, _t = _emby_list_items(pid, 0, 3, "", "")
-            for it in items:
-                iid = str(it.get("Id") or "")
-                if iid:
-                    cands.append(iid)
+            data = handle_vod({"ac": ["videolist"], "t": [tid], "pg": ["1"]}, "")
+            for vod in (data.get("list") or [])[:4]:
+                if isinstance(vod, dict) and vod.get("vod_id"):
+                    vids.append(str(vod.get("vod_id")))
         except Exception:
             pass
-        if cands:
+        if vids:
             break
-    if not cands:
-        cands = ["47156"]
-    for iid in cands[:3]:
-        u = ""
+    urls = []
+    for vid in vids[:4]:
         try:
-            u = _emby_stream_url(iid, "")
+            u = _emby_stream_url(vid, "")
         except Exception:
             u = ""
-        if not u or not (u.startswith("http") or u.startswith("/play")):
-            continue
+        if u and ("webdav.fucku.top" in u or u.startswith("/play")):
+            urls.append((vid, u))
+    if not urls:
+        _DAV_PROBE.update(ts=time.time(), detail="probe: no webdav candidate")
+        return _DAV_PROBE["alive"] is True     # 取不到基础库候选 → 不改状态
+    for vid, u in urls[:3]:
         req = urllib.request.Request(u, headers={"Range": "bytes=0-0", "User-Agent": "MediaHubProbe/1.0"})
         try:
             r = urllib.request.urlopen(req, timeout=25)
             r.read(1)
-            _DAV_PROBE.update(alive=True, ts=time.time(), detail="probe %s -> alive" % iid)
+            _DAV_PROBE.update(alive=True, ts=time.time(), detail="probe %s -> alive" % vid)
             return True
         except urllib.error.HTTPError as ex:
             body = ""
@@ -2112,13 +2115,12 @@ def _dav_probe_once() -> bool:
                 pass
             ok = ex.code in (200, 206)
             _DAV_PROBE.update(alive=ok, ts=time.time(),
-                              detail="probe %s -> HTTP %s %s" % (iid, ex.code, body[:80].replace("\n", " ")))
+                              detail="probe %s -> HTTP %s %s" % (vid, ex.code, body[:80].replace("\n", " ")))
             return ok
         except Exception as exc:
-            _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe %s -> %s" % (iid, str(exc)[:60]))
+            _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe %s -> %s" % (vid, str(exc)[:60]))
             return False
-    _DAV_PROBE.update(alive=False, ts=time.time(), detail="no probe candidate")
-    return False
+    return _DAV_PROBE["alive"] is True
 
 _DAV_PROBE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dav_probe.json")
 
@@ -4427,7 +4429,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     except Exception:
         pass
     try:
-        threading.Thread(target=_dav_probe_refresh, daemon=True).start()   # 启动即探一次，不依赖预热链
+        _dav_probe_kick()   # 启动即探一次（single-flight，不依赖预热链）
     except Exception:
         pass
     server = ThreadingHTTPServer((HOST, PORT), Handler)
