@@ -2384,6 +2384,27 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if p.startswith("/System/") or p.startswith("/Branding/") or p.startswith("/Notifications"):
         return ("json", {}, 200)
 
+    # ---- 临时诊断（排查完删）: /emby/__diag?u=<url> 或 ?vid=<id> ----
+    if p == "/__diag":
+        _u = _first(qs, "u", default="")
+        if _u:
+            return ("json", {"u": _py_norm_url(_u), "live": _url_live(_u)}, 200)
+        _vid = _first(qs, "vid", default="")
+        _nm = _first(qs, "name", default="yezi4k")
+        _out = []
+        _neps = 0
+        if _vid:
+            _vod = _py_detail(_nm, _vid) or {}
+            _eps = _emby_episodes_from_vod(_vod)
+            _neps = len(_eps)
+            _froms = str(_vod.get("vod_play_from") or "").split("$$$")
+            for _i, _e in enumerate(_eps[:12]):
+                _uu = _py_resolve_ep(_nm, _vid, _e, _froms)
+                _vv = _PY_URL_LIVE.get(_py_norm_url(_uu)) if _uu else None
+                _out.append({"i": _i, "season": _e.get("season"), "nm": _e.get("name"),
+                             "u": (_uu or "")[:110], "lv": (_vv[1] if _vv else None)})
+        return ("json", {"vid": _vid, "n_eps": _neps, "eps": _out}, 200)
+
     # ---- m3u8 文本代理（http 明文子播放列表 → https）----
     if p == "/m3u8" or p.startswith("/m3u8?"):
         u = _first(qs, "u", default="")
