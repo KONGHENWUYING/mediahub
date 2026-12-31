@@ -3422,9 +3422,11 @@ def _m3u8_seg_live(master_url: str, master_head: bytes, timeout: float) -> bool:
     except Exception:
         return True
 
-def _url_live(url: str, timeout: float = 8.0) -> bool:
-    """CDN 直链存活校验：m3u8 需 #EXTM3U 且首分片活（防僵尸 master）、视频需 ftyp/容器魔数；HTML/错误页判死。
-    CDN 全球可达（不是那台国内 VPS），校验便宜；结果缓存 5 分钟。"""
+def _url_live(url: str, timeout: float = 8.0) -> Any:
+    """CDN 直链存活校验 → True(活) / False(确认死) / None(Render 连不上，无法判定)。
+
+    Render 在新加坡：国内 CDN（如 rrcdnbf6）从这里 502/超时，但 **手机端 302 后是直连 CDN 拉流的**
+    —— 「Render 连不上」不等于「死」。只有拿到坏响应（HTML 错误页 / 404 / 僵尸 m3u8 分片）才判死。"""
     u = _py_norm_url(str(url or ""))
     if not u.startswith("http"):
         return False
@@ -3432,9 +3434,9 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
     with _PYV_LOCK:
         hit = _PY_URL_LIVE.get(u)
         if hit and (now - hit[0]) < 300:
-            return bool(hit[1])
+            return hit[1]                 # True / False / None 都缓存
     _MKV = bytes([0x1a, 0x45, 0xdf, 0xa3])
-    alive = False
+    alive: Any = False
     try:
         req = urllib.request.Request(u, headers={
             "User-Agent": _DOUBAN_UA, "Range": "bytes=0-1023"})
@@ -3448,8 +3450,10 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
                 alive = _m3u8_seg_live(u, head, timeout)
             elif "video/" in ctype or b"ftyp" in head[:128] or head[:4] == _MKV:
                 alive = True
+    except urllib.error.HTTPError:
+        alive = False                     # 拿到 HTTP 错误码（404/403/5xx）→ 确认死
     except Exception:
-        alive = False
+        alive = None                      # 网络错误/超时 → Render 无法判定（可能国内 CDN）
     with _PYV_LOCK:
         _PY_URL_LIVE[u] = (now, alive)
         if len(_PY_URL_LIVE) > 500:
@@ -3458,11 +3462,20 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
     return alive
 
 
+def _url_accept(u: str, lv: Any) -> bool:
+    """存活判定 → 是否放行：True 放行；None 时 https 放行（手机直连 CDN）/ http 拒绝（混内容走代理，Render 都够不着就废了）；False 拒绝。"""
+    if lv is True:
+        return True
+    if lv is None:
+        return u.startswith("https")
+    return False
+
+
 def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> str:
     """解析「这一条线路的这一集」：playerContent + CDN 存活校验；按 season/index 缓存 600s。"""
     raw = _py_norm_url(str(e.get("url") or ""))
     if raw.startswith("http"):
-        return raw if _url_live(raw) else ""
+        return raw if _url_accept(raw, _url_live(raw)) else ""
     snum = int(e.get("season") or 1)
     key = "url:%s|%s|s%d|e%s" % (name, vid, snum, e.get("index"))
     now = time.time()
@@ -3488,8 +3501,8 @@ def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> 
         _py_net_done(_s)
     if u and ("token=" in u or "/pan" in u):
         pass            # 令牌型链接：每访问一次耗一次配额 → 不预探测，直接交给播放器
-    elif u and not _url_live(u):
-        u = ""          # 死线（返回 HTML 的错误页）→ 当空，交给上层换线
+    elif u and not _url_accept(u, _url_live(u)):
+        u = ""          # 死线（返回 HTML 的错误页）/ http 连不上 → 当空，交给上层换线
     with _PYV_LOCK:
         _PYV_CACHE[key] = (now, u)
         if u:
