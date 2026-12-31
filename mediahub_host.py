@@ -3610,9 +3610,11 @@ def _url_live(url: str, timeout: float = 8.0) -> Any:
             elif "video/" in ctype or b"ftyp" in head[:128] or head[:4] == _MKV:
                 alive = True
     except urllib.error.HTTPError as _he:
-        # 4xx（404/403）→ 确认死；5xx（如 Cloudflare 522 origin 超时）→ 海外边缘够不着源站，
-        # 国内手机大概率能直连 → 按"无法判定"处理
-        alive = None if _he.code >= 500 else False
+        # 实测：rrcdnbf6 等国内 CDN 对海外 IP 回 404（国内沙箱同一 URL 是 206 m3u8）；
+        # Cloudflare 国内源站海外边缘回 521/522。https 直连线是「手机 302 后直连拉流」，
+        # Render 只是个 302 方 → 海外拿到 4xx/5xx 一律按「无法判定」(None) 放行；
+        # http 线要过 Render 的 /emby/m3u8 代理（混内容），Render 够不着就真没戏 → 判死。
+        alive = None if u.startswith("https") else False
     except Exception:
         alive = None                      # 网络错误/超时 → Render 无法判定（可能国内 CDN）
     with _PYV_LOCK:
