@@ -853,9 +853,61 @@ def _play_kick(vid, base):
 _ORIG_EMBY_LIST = H._emby_list_items
 
 
+def _merge_py_search(items, total, wd, limit):
+    """全局搜索时把 3 个 py 源（椰子4K / 4K专区 / 臻彩4K）的搜索结果也并进来。
+    原逻辑在「基础库上游死」时只搜免扫4K，所以之前搜索只能搜到一部分。"""
+    names = list(getattr(H, '_PYV', {}) or {})
+    if not names:
+        return items, total
+    seen = set(str(it.get('Id') or '') for it in items if isinstance(it, dict))
+    out = list(items)
+    n_each = max(10, min(int(limit or 30), 30))
+
+    def one(name):
+        try:
+            return H._py_list_items('pyv:%s:0' % name, 0, n_each, wd)
+        except Exception:
+            return ([], 0)
+
+    ex = cf.ThreadPoolExecutor(len(names), thread_name_prefix='pysearch')
+    try:
+        futs = [ex.submit(one, n) for n in names]
+        cf.wait(futs, timeout=9)
+        for f in futs:
+            if not f.done():
+                continue
+            try:
+                pitems, _pt = f.result()
+            except Exception:
+                continue
+            for it in (pitems or []):
+                if not isinstance(it, dict):
+                    continue
+                iid = str(it.get('Id') or '')
+                if not iid or iid in seen:
+                    continue
+                seen.add(iid)
+                out.append(it)
+    except Exception:
+        pass
+    finally:
+        try:
+            ex.shutdown(wait=False)
+        except Exception:
+            pass
+    if len(out) != len(items):
+        total = max(int(total or 0), len(out))
+    return out, total
+
+
 def list_items_playable(parent_id, start, limit, wd, base, extra=None):
-    """包一层 _emby_list_items：给列表条目打 Playable 标记并按可播性排序。"""
+    """包一层 _emby_list_items：给列表条目打 Playable 标记并按可播性排序；全局搜索并上 py 源结果。"""
     items, total = _ORIG_EMBY_LIST(parent_id, start, limit, wd, base, extra)
+    try:
+        if wd and not parent_id and int(start or 0) == 0:
+            items, total = _merge_py_search(items, total, wd, limit)
+    except Exception:
+        pass
     try:
         items = _annotate_playable(items, base)
     except Exception:
