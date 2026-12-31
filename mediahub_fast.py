@@ -761,6 +761,131 @@ def _stream_spy(self,upstream_url,play_id):
             _r.append('PLAY end bytes=%d range=%s ua=%s' % (cw.n,rng,ua))
             del _r[:-14]
 
+
+# ---------------------------------------------------------------------------
+# 可播性预检（Playability probe）
+#   目的：浏览器（<video>）只能放 mp4(ftyp)；mkv / 403 死链 / NoMedia 一律不可播。
+#   _play_probe 对单个条目：PlaybackInfo -> DirectStreamUrl -> Range 取 64 字节 -> 认魔数。
+#   结果缓存在 _PLAY（ok 6h，坏状态 15min 后自动重探，源恢复能自愈）。
+#   列表请求时顺手给每个条目打 Playable = True/False，ok 排前、死的排后。
+# ---------------------------------------------------------------------------
+_PLAY = {}                 # vid -> (ts, state); state: ok|mkv|dead|none|err|other
+_PLAY_LOCK = threading.RLock()
+_PLAY_BUSY = set()
+_PLAY_POOL = cf.ThreadPoolExecutor(3, thread_name_prefix='playchk')
+_PLAY_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+            'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
+_PLAY_TTL = {'ok': 6 * 3600, 'mkv': 6 * 3600, 'dead': 900, 'none': 900, 'err': 300, 'other': 1800}
+_PLAY_RANK = {'ok': 0, 'other': 1, 'err': 2, 'none': 3, 'dead': 4, 'mkv': 5}
+
+
+def _play_probe(vid, base):
+    """探测一个条目在浏览器里能不能播：ok=mp4(ftyp) / mkv=EBML / dead=4xx / none=无源 / err=异常"""
+    try:
+        d = H._emby_playback_info(vid, base)
+        ms = (d or {}).get('MediaSources') or []
+    except Exception:
+        return 'err'
+    if not ms:
+        return 'none'
+    url = str(ms[0].get('DirectStreamUrl') or '')
+    if not url:
+        return 'none'
+    try:
+        r = requests.get(url, headers={'Range': 'bytes=0-63', 'User-Agent': _PLAY_UA},
+                         timeout=(8, 25), stream=True, allow_redirects=True)
+        code = r.status_code
+        head = b''
+        if code in (200, 206):
+            for chunk in r.iter_content(64):
+                head = chunk[:64]
+                break
+        r.close()
+    except Exception:
+        return 'err'
+    if code >= 400:
+        return 'dead'
+    if head[4:8] == b'ftyp' or head[:4] == b'ftyp':
+        return 'ok'
+    if head[:4] == b'\x1a\x45\xdf\xa3':
+        return 'mkv'
+    return 'other'
+
+
+def _play_get(vid):
+    with _PLAY_LOCK:
+        hit = _PLAY.get(vid)
+    if not hit:
+        return None
+    ts, st = hit
+    if time.time() - ts > _PLAY_TTL.get(st, 600):
+        return None
+    return st
+
+
+def _play_kick(vid, base):
+    with _PLAY_LOCK:
+        if vid in _PLAY_BUSY:
+            return
+        _PLAY_BUSY.add(vid)
+
+    def run():
+        try:
+            st = _play_probe(vid, base)
+            with _PLAY_LOCK:
+                _PLAY[vid] = (time.time(), st)
+                if len(_PLAY) > 20000:
+                    for old in list(_PLAY)[:2000]:
+                        _PLAY.pop(old, None)
+        except Exception:
+            pass
+        finally:
+            with _PLAY_LOCK:
+                _PLAY_BUSY.discard(vid)
+
+    try:
+        _PLAY_POOL.submit(run)
+    except Exception:
+        with _PLAY_LOCK:
+            _PLAY_BUSY.discard(vid)
+
+
+_ORIG_EMBY_LIST = H._emby_list_items
+
+
+def list_items_playable(parent_id, start, limit, wd, base, extra=None):
+    """包一层 _emby_list_items：给列表条目打 Playable 标记并按可播性排序。"""
+    items, total = _ORIG_EMBY_LIST(parent_id, start, limit, wd, base, extra)
+    try:
+        items = _annotate_playable(items, base)
+    except Exception:
+        pass
+    return items, total
+
+
+def _annotate_playable(items, base):
+    if not isinstance(items, list) or not items:
+        return items
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            out.append(it)
+            continue
+        iid = str(it.get('Id') or '')
+        if (not iid) or it.get('IsFolder') or str(it.get('Type') or '') == 'Series':
+            out.append(it)
+            continue
+        st = _play_get(iid)
+        if st is None:
+            _play_kick(iid, base)
+        else:
+            it['Playable'] = (st == 'ok')
+            it['PlayableState'] = st
+        out.append(it)
+    out.sort(key=lambda x: _PLAY_RANK.get(str(x.get('PlayableState') or ''), 2) if isinstance(x, dict) else 2)
+    return out
+
+
 def activate():
     global ORIG_RESOLVE,ORIG_STREAM
     ORIG_STREAM=H.Handler._stream_proxy
@@ -782,6 +907,9 @@ def activate():
     # Do not queue hundreds of unrelated images or metadata while a phone scrolls.
     H._prefetch_next=lambda qs: None
     H._emby_warm_covers=lambda rows: None
+    global _ORIG_EMBY_LIST
+    _ORIG_EMBY_LIST = H._emby_list_items
+    H._emby_list_items = list_items_playable
     H._keep_warm_bg=lambda: None
     H._warm_loop=lambda: None
     H._get_tmdb_pool=lambda: TMDB
