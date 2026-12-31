@@ -3342,16 +3342,24 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     lines = _py_lines(vod)
     multi_line_movie = len(lines) > 1 and max(lines.values()) <= 2   # 多线路单片
     if multi_line_movie or len(eps) <= 8:
-        # 电影 / 短片：逐线路解析，凑够 4 个能播的就停（不再每条都跑换线兜底，省时间）
-        strong, weak = [], []
+        # 电影 / 短片：逐线路解析，凑够 2 条「Render 已验证活」就停。
+        # 分级：strong(已验活) > unver(https 但 Render 连不上——国内 CDN，手机能直连) > weak(pan 伪线路)
+        strong, unver, weak = [], [], []
         for i, e in enumerate(eps[:12]):
             s1 = _py_media_source(e, i, item_id, base, fallback=False)
             pth = s1.get("Path") or ""
             if pth:
-                (weak if "/pan" in pth else strong).append(s1)
-            if len(strong) >= 2:        # 有 2 条正常线路就够，不必再往下试
+                if "/pan" in pth:
+                    weak.append(s1)
+                else:
+                    _v = _PY_URL_LIVE.get(_py_norm_url(pth))
+                    if _v and _v[1] is True:
+                        strong.append(s1)      # Render 能连上且内容确认是视频/m3u8
+                    else:
+                        unver.append(s1)       # Render 连不上/5xx：多半国内 CDN → 手机直连可播
+            if len(strong) >= 2:        # 有 2 条已验证正常的线路就够，不必再往下试
                 break
-        srcs = strong or weak
+        srcs = strong or unver or weak
         if not srcs:
             # 一条都没解出来 → 换线兜底解析第一次
             s1 = _py_media_source(eps[0], 0, item_id, base, fallback=True)
@@ -3450,8 +3458,10 @@ def _url_live(url: str, timeout: float = 8.0) -> Any:
                 alive = _m3u8_seg_live(u, head, timeout)
             elif "video/" in ctype or b"ftyp" in head[:128] or head[:4] == _MKV:
                 alive = True
-    except urllib.error.HTTPError:
-        alive = False                     # 拿到 HTTP 错误码（404/403/5xx）→ 确认死
+    except urllib.error.HTTPError as _he:
+        # 4xx（404/403）→ 确认死；5xx（如 Cloudflare 522 origin 超时）→ 海外边缘够不着源站，
+        # 国内手机大概率能直连 → 按"无法判定"处理
+        alive = None if _he.code >= 500 else False
     except Exception:
         alive = None                      # 网络错误/超时 → Render 无法判定（可能国内 CDN）
     with _PYV_LOCK:
