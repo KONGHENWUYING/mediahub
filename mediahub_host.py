@@ -2388,7 +2388,24 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if p == "/__diag":
         _u = _first(qs, "u", default="")
         if _u:
-            return ("json", {"u": _py_norm_url(_u), "live": _url_live(_u)}, 200)
+            _res = {"u": _py_norm_url(_u), "live": _url_live(_u)}
+            try:
+                _req = urllib.request.Request(_py_norm_url(_u), headers={
+                    "User-Agent": _DOUBAN_UA, "Range": "bytes=0-1023"})
+                with urllib.request.urlopen(_req, timeout=10) as _r:
+                    _b = _r.read(300)
+                    _res["status"] = _r.status
+                    _res["ctype"] = str(_r.headers.get("Content-Type"))
+                    _res["head"] = _b[:200].decode("utf-8", "replace")
+            except urllib.error.HTTPError as _e:
+                _res["http_error"] = _e.code
+                try:
+                    _res["body"] = _e.read(200).decode("utf-8", "replace")
+                except Exception:
+                    pass
+            except Exception as _e:
+                _res["exc"] = "%s: %s" % (type(_e).__name__, str(_e)[:120])
+            return ("json", _res, 200)
         _vid = _first(qs, "vid", default="")
         _nm = _first(qs, "name", default="yezi4k")
         _out = []
