@@ -2077,6 +2077,32 @@ def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
             "ErrorCode": "Success" if srcs else "NoMediaError"}
 
 
+def _emby_filter_items(items: List[Any], extra: Optional[Dict[str, str]]) -> Tuple[List[Any], bool]:
+    """按 IncludeItemTypes / ExcludeItemTypes / IsMovie / IsSeries 过滤（客户端「分类」筛选会带这些）。
+    返回 (过滤后 items, 是否发生了过滤)。"""
+    if not extra:
+        return items, False
+    inc = [x.strip().lower() for x in (extra.get("IncludeItemTypes") or "").split(",") if x.strip()]
+    exc = [x.strip().lower() for x in (extra.get("ExcludeItemTypes") or "").split(",") if x.strip()]
+    is_movie = str(extra.get("IsMovie") or "").lower() == "true"
+    is_series = str(extra.get("IsSeries") or "").lower() == "true"
+    if not inc and not exc and not is_movie and not is_series:
+        return items, False
+    out = []
+    for it in items:
+        t = str(it.get("Type") or "").lower()
+        if inc and t not in inc:
+            continue
+        if exc and t in exc:
+            continue
+        if is_movie and t != "movie":
+            continue
+        if is_series and t != "series":
+            continue
+        out.append(it)
+    return out, True
+
+
 def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
                      extra: Optional[Dict[str, str]] = None) -> Tuple[List[Any], int]:
     """返回 (items, total)"""
@@ -2293,6 +2319,9 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
                 if v:
                     extra[k] = v
             items, total = _emby_list_items(parent, start, limit, wd, base, extra)
+            items, _flt = _emby_filter_items(items, extra)
+            if _flt:
+                total = len(items)
             return ("json", {"Items": items, "TotalRecordCount": total, "StartIndex": start}, 200)
         if len(parts) >= 4 and parts[2] == "Items":
             rest = "/".join(parts[3:])
@@ -2359,6 +2388,9 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
                 if v:
                     extra[k] = v
             items, total = _emby_list_items(parent, start, limit, wd, base, extra)
+            items, _flt = _emby_filter_items(items, extra)
+            if _flt:
+                total = len(items)
             return ("json", {"Items": items, "TotalRecordCount": total, "StartIndex": start}, 200)
         iid = parts[1]
         rest = "/".join(parts[2:])
@@ -3212,8 +3244,10 @@ def _py_media_source(ep: Dict[str, Any], number: int, item_id: str, base: str,
     vodc = _py_detail(name, vid) or {}
     froms = str(vodc.get("vod_play_from") or "").split("$$$")
     url = _py_resolve_ep(name, vid, ep, froms)          # 本线解析（带 CDN 存活校验）
-    if not url and fallback:
-        url = _py_resolve_stream(name, vid, number)      # 死线 → 换线兜底
+    if fallback and (not url or "/pan" in url):
+        alt = _py_resolve_stream(name, vid, number)      # 死线/pan 伪线路 → 换线找正常线路
+        if alt and (not url or "/pan" not in alt):
+            url = alt
     ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").lower() or "mkv"
     msid = hashlib.md5(("%s|%d" % (item_id, number)).encode("utf-8", "ignore")).hexdigest()[:16]
     return {
@@ -3309,13 +3343,15 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     multi_line_movie = len(lines) > 1 and max(lines.values()) <= 2   # 多线路单片
     if multi_line_movie or len(eps) <= 8:
         # 电影 / 短片：逐线路解析，凑够 4 个能播的就停（不再每条都跑换线兜底，省时间）
-        srcs = []
+        strong, weak = [], []
         for i, e in enumerate(eps[:12]):
             s1 = _py_media_source(e, i, item_id, base, fallback=False)
-            if s1.get("Path"):
-                srcs.append(s1)
-            if len(srcs) >= 4:
+            pth = s1.get("Path") or ""
+            if pth:
+                (weak if "/pan" in pth else strong).append(s1)
+            if len(strong) >= 2:        # 有 2 条正常线路就够，不必再往下试
                 break
+        srcs = strong or weak
         if not srcs:
             # 一条都没解出来 → 换线兜底解析第一次
             s1 = _py_media_source(eps[0], 0, item_id, base, fallback=True)
@@ -3340,10 +3376,56 @@ def _py_playback_info(item_id: str, base: str) -> Dict[str, Any]:
 _PY_URL_LIVE: Dict[str, Any] = {}   # url -> (ts, bool)
 
 
+def _py_norm_url(u: str) -> str:
+    """URL path 里的非 ASCII（中文）做百分号编码：
+    否则 urllib 校验会 ascii 崩 → 误判死线（弃掉真能放的备用线），302 带生中文客户端也会挂。"""
+    u = str(u or "")
+    if not u.startswith("http"):
+        return u
+    try:
+        p = urllib.parse.urlsplit(u)
+        if p.path and any(ord(c) > 127 for c in p.path):
+            u = urllib.parse.urlunsplit((p.scheme, p.netloc,
+                                          urllib.parse.quote(p.path, safe="/"),
+                                          p.query, p.fragment))
+    except Exception:
+        pass
+    return u
+
+def _m3u8_seg_live(master_url: str, master_head: bytes, timeout: float) -> bool:
+    """m3u8 首分片探活：防「僵尸 master」（主清单在、分片全 404）被选中。
+    保守：只在分片明确死（404/HTML 错误页）时判死，探测不出结果就放行，避免误杀活线。"""
+    try:
+        text = master_head.decode("utf-8", "replace")
+        segs = [l.strip() for l in text.splitlines()
+                if l.strip() and not l.lstrip().startswith("#")]
+        if not segs:
+            return True
+        seg = segs[0]
+        if seg.startswith("//"):
+            seg = "https:" + seg
+        if not seg.startswith("http"):
+            seg = master_url.rsplit("/", 1)[0] + "/" + seg.lstrip("/")
+        seg = _py_norm_url(seg)
+        req = urllib.request.Request(seg, headers={"User-Agent": _DOUBAN_UA,
+                                                   "Range": "bytes=0-2047"})
+        with urllib.request.urlopen(req, timeout=min(timeout, 6.0)) as s:
+            sb = s.read(2048)
+            ct = (s.headers.get("Content-Type") or "").lower()
+            if "text/html" in ct and b"<html" in sb.lower()[:300]:
+                return False
+            if b"\x47" in sb[:400] or b"ftyp" in sb[:128] or b"#EXTM3U" in sb:
+                return True
+            return len(sb) >= 512
+    except urllib.error.HTTPError:
+        return False
+    except Exception:
+        return True
+
 def _url_live(url: str, timeout: float = 8.0) -> bool:
-    """CDN 直链存活校验：m3u8 需 #EXTM3U、视频需 ftyp/容器魔数；HTML/错误页判死。
+    """CDN 直链存活校验：m3u8 需 #EXTM3U 且首分片活（防僵尸 master）、视频需 ftyp/容器魔数；HTML/错误页判死。
     CDN 全球可达（不是那台国内 VPS），校验便宜；结果缓存 5 分钟。"""
-    u = str(url or "")
+    u = _py_norm_url(str(url or ""))
     if not u.startswith("http"):
         return False
     now = time.time()
@@ -3363,7 +3445,7 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
             if hl.startswith(b"<!doctype") or hl.startswith(b"<html") or "text/html" in ctype:
                 alive = False
             elif "mpegurl" in ctype or hl.startswith(b"#extm3u"):
-                alive = True
+                alive = _m3u8_seg_live(u, head, timeout)
             elif "video/" in ctype or b"ftyp" in head[:128] or head[:4] == _MKV:
                 alive = True
     except Exception:
@@ -3378,7 +3460,7 @@ def _url_live(url: str, timeout: float = 8.0) -> bool:
 
 def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> str:
     """解析「这一条线路的这一集」：playerContent + CDN 存活校验；按 season/index 缓存 600s。"""
-    raw = str(e.get("url") or "")
+    raw = _py_norm_url(str(e.get("url") or ""))
     if raw.startswith("http"):
         return raw if _url_live(raw) else ""
     snum = int(e.get("season") or 1)
@@ -3399,7 +3481,7 @@ def _py_resolve_ep(name: str, vid: str, e: Dict[str, Any], froms: List[str]) -> 
         return ""
     try:
         pr = sp.playerContent(fl, raw, None) or {}
-        u = str(pr.get("url") or "")
+        u = _py_norm_url(str(pr.get("url") or ""))
     except Exception:
         u = ""
     finally:
@@ -3448,6 +3530,7 @@ def _py_resolve_stream(name: str, vid: str, ep_index: int) -> str:
     cand = cand[:6]
 
     # 2 路并行（和 _py_net 的每源 2 并发名额一致）；谁先解出活链就用谁
+    weak = ""
     try:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         ex = ThreadPoolExecutor(max_workers=2)
@@ -3458,10 +3541,17 @@ def _py_resolve_stream(name: str, vid: str, ep_index: int) -> str:
                     u = f.result()
                 except Exception:
                     u = ""
-                if u:
-                    return u
+                if not u:
+                    continue
+                if "/pan" in u:          # pan*.php：伪 PNG 分片，普通播放器放不了 → 只做最后备选
+                    weak = weak or u
+                    continue
+                return u
         finally:
             ex.shutdown(wait=False)
+        if weak:
+            return weak
+        return ""
     except Exception as exc:
         print("[host] py resolve pool: %s" % exc)
     return ""
