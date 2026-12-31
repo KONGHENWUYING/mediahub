@@ -1729,7 +1729,10 @@ def _emby_views() -> List[Dict[str, Any]]:
         classes = get_classes()
     except Exception:
         classes = []
+    _hide_base = _dav_upstream_dead()   # 上游 123pan CDN 死 → 基础库播不了，先从库列表隐藏（探测恢复后自动放回）
     for c in classes:
+        if _hide_base:
+            break
         tid = str(c.get("type_id"))
         out.append({
             "Name": str(c.get("type_name") or tid),
@@ -2117,13 +2120,38 @@ def _dav_probe_once() -> bool:
     _DAV_PROBE.update(alive=False, ts=time.time(), detail="no probe candidate")
     return False
 
+_DAV_PROBE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dav_probe.json")
+
+def _dav_probe_disk_load() -> None:
+    try:
+        with open(_DAV_PROBE_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("alive") is not None:
+            _DAV_PROBE.update(alive=bool(d.get("alive")), ts=float(d.get("ts") or 0),
+                              detail=str(d.get("detail") or ""))
+    except Exception:
+        pass
+
+def _dav_probe_disk_save() -> None:
+    try:
+        with open(_DAV_PROBE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"alive": _DAV_PROBE["alive"], "ts": _DAV_PROBE["ts"],
+                       "detail": _DAV_PROBE["detail"]}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+def _dav_probe_refresh() -> bool:
+    r = _dav_probe_once()
+    _dav_probe_disk_save()
+    return r
+
 def _dav_probe_kick() -> None:
     if _DAV_PROBE["probing"]:
         return
     _DAV_PROBE["probing"] = True
     def _run():
         try:
-            _dav_probe_once()
+            _dav_probe_refresh()
         except Exception as exc:
             _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe error: %s" % str(exc)[:60])
         finally:
@@ -2145,7 +2173,7 @@ def _dav_probe_loop() -> None:
         time.sleep(300)
         if not _DAV_PROBE["probing"]:
             try:
-                _dav_probe_once()
+                _dav_probe_refresh()
             except Exception:
                 pass
 
@@ -2222,6 +2250,8 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
     if not parent_id and not wd:
         # 不带 ParentId 的"全站"请求（部分客户端首页这么拿）：当「最新资源」处理，别回空
         parent_id = "lib:1"
+    if _dav_upstream_dead() and (parent_id.startswith("lib:") or (parent_id == "" and not wd)):
+        return [], 0          # 基础库上游死（123pan CDN 403）→ 播不了，先隐藏
     if parent_id.startswith("se:"):
         kind, vid, season = _emby_item_id_parts(parent_id)
         vod = _emby_vod_detail(vid)
@@ -2240,6 +2270,12 @@ def _emby_list_items(parent_id: str, start: int, limit: int, wd: str, base: str,
         # 免扫4K（远程 Emby）的库 / 季
         return _okemby_list(parent_id, start, limit, wd, extra)
     elif wd:
+        if _dav_upstream_dead():
+            # 基础库搜索来自 webdav 快照 → 上游死时只回免扫4K 的搜索结果
+            try:
+                return _okemby_list("", 0, limit, wd)
+            except Exception:
+                return [], 0
         qs = {"ac": ["videolist"], "wd": [wd], "pg": [str(start // 100 + 1)]}
     else:
         return [], 0
@@ -4381,6 +4417,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         pass
 
     _load_baked_posters()
+    try:
+        _dav_probe_disk_load()
+    except Exception:
+        pass
+    try:
+        threading.Thread(target=_dav_probe_refresh, daemon=True).start()   # 启动即探一次，不依赖预热链
+    except Exception:
+        pass
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
 
@@ -4404,11 +4448,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             pass
         try:
             _warm_details()
-        except Exception:
-            pass
-        # 上游字节流探活（webdav → 123pan CDN），死时基础库快速失败
-        try:
-            _dav_probe_kick()
         except Exception:
             pass
     threading.Thread(target=_py_boot_warm, daemon=True).start()
