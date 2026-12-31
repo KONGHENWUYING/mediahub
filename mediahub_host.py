@@ -2019,6 +2019,7 @@ def _emby_season_item(season: int, sname: str, vod: Dict[str, Any], count: int) 
 
 
 def _emby_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
+    item_id = _emby_canon_item_id(item_id)
     if item_id.startswith(("pyi:", "pye:")):
         return _py_item_detail(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
@@ -2052,7 +2053,104 @@ def _emby_item_detail(item_id: str, base: str) -> Optional[Dict[str, Any]]:
     return item
 
 
+# ---- 客户端 id 别名：影视仓对 椰子4K 条目发 i4k:<vid>（实测 i4k:62254），桥接回 pyi:yezi4k:<vid> ----
+_PY_ID_ALIAS = {"i4k": "pyi:yezi4k"}
+
+def _emby_canon_item_id(item_id: str) -> str:
+    item_id = str(item_id or "")
+    if ":" in item_id:
+        pfx = item_id.split(":", 1)[0]
+        alt = _PY_ID_ALIAS.get(pfx)
+        if alt:
+            return alt + item_id[len(pfx):]
+    return item_id
+
+# ---- 上游字节流存活探测（webdav.fucku.top → 123pan CDN）----
+# CDN 无下载权限（403 50002）时基础库全线不可播；探测到死就快速失败，别让玩家干等/黑屏
+_DAV_PROBE = {"alive": None, "ts": 0.0, "detail": "", "probing": False}
+_DAV_ERR_MSG = "MediaHub 上游（webdav.fucku.top → 123pan CDN）暂无下载权限（403 50002），基础库暂不可播；请改用 免扫4K / 椰子4K 库"
+
+def _dav_probe_once() -> bool:
+    """取基础库代表文件的 1 字节（自动跟随 302，看最终状态码）。"""
+    import urllib.request, urllib.error
+    cands = []
+    for pid in ("lib:2", "lib:5"):
+        try:
+            items, _t = _emby_list_items(pid, 0, 3, "", "")
+            for it in items:
+                iid = str(it.get("Id") or "")
+                if iid:
+                    cands.append(iid)
+        except Exception:
+            pass
+        if cands:
+            break
+    if not cands:
+        cands = ["47156"]
+    for iid in cands[:3]:
+        u = ""
+        try:
+            u = _emby_stream_url(iid, "")
+        except Exception:
+            u = ""
+        if not u or not (u.startswith("http") or u.startswith("/play")):
+            continue
+        req = urllib.request.Request(u, headers={"Range": "bytes=0-0", "User-Agent": "MediaHubProbe/1.0"})
+        try:
+            r = urllib.request.urlopen(req, timeout=25)
+            r.read(1)
+            _DAV_PROBE.update(alive=True, ts=time.time(), detail="probe %s -> alive" % iid)
+            return True
+        except urllib.error.HTTPError as ex:
+            body = ""
+            try:
+                body = ex.read(120).decode("utf-8", "replace")
+            except Exception:
+                pass
+            ok = ex.code in (200, 206)
+            _DAV_PROBE.update(alive=ok, ts=time.time(),
+                              detail="probe %s -> HTTP %s %s" % (iid, ex.code, body[:80].replace("\n", " ")))
+            return ok
+        except Exception as exc:
+            _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe %s -> %s" % (iid, str(exc)[:60]))
+            return False
+    _DAV_PROBE.update(alive=False, ts=time.time(), detail="no probe candidate")
+    return False
+
+def _dav_probe_kick() -> None:
+    if _DAV_PROBE["probing"]:
+        return
+    _DAV_PROBE["probing"] = True
+    def _run():
+        try:
+            _dav_probe_once()
+        except Exception as exc:
+            _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe error: %s" % str(exc)[:60])
+        finally:
+            _DAV_PROBE["probing"] = False
+    threading.Thread(target=_run, daemon=True).start()
+
+def _dav_upstream_dead() -> bool:
+    """已知上游字节流死则 True；未知时乐观 False 并顺手后台探测。"""
+    now = time.time()
+    if _DAV_PROBE["alive"] is None or now - _DAV_PROBE["ts"] > 300:
+        _dav_probe_kick()
+        if _DAV_PROBE["alive"] is None:
+            return False
+    return _DAV_PROBE["alive"] is False
+
+def _dav_probe_loop() -> None:
+    """每 5 分钟探一次上游字节流，避免状态长期未知。"""
+    while True:
+        time.sleep(300)
+        if not _DAV_PROBE["probing"]:
+            try:
+                _dav_probe_once()
+            except Exception:
+                pass
+
 def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
+    item_id = _emby_canon_item_id(item_id)
     if item_id.startswith(("pyi:", "pye:")):
         return _py_playback_info(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
@@ -2065,6 +2163,9 @@ def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     eps = _emby_episodes_from_vod(vod)
     if kind == "ep":
         if 0 <= num < len(eps):
+            if _dav_upstream_dead():
+                return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError",
+                        "ErrorMessage": _DAV_ERR_MSG}
             return {"MediaSources": [_emby_media_source(eps[num], num, item_id, base)],
                     "PlaySessionId": "ps-%s" % hashlib.md5(item_id.encode()).hexdigest()[:12],
                     "ErrorCode": "Success"}
@@ -2072,6 +2173,9 @@ def _emby_playback_info(item_id: str, base: str) -> Dict[str, Any]:
     if len(eps) > 1:
         return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError"}
     srcs = [_emby_media_source(e, i, vid, base) for i, e in enumerate(eps)]
+    if srcs and _dav_upstream_dead():
+        return {"MediaSources": [], "PlaySessionId": "ps", "ErrorCode": "NoMediaError",
+                "ErrorMessage": _DAV_ERR_MSG}
     return {"MediaSources": srcs,
             "PlaySessionId": "ps-%s" % hashlib.md5(vid.encode()).hexdigest()[:12],
             "ErrorCode": "Success" if srcs else "NoMediaError"}
@@ -2255,6 +2359,13 @@ def _stream_reply(url: str, base: str = "") -> Tuple[str, Any, int]:
             return ("m3u8", data, 200)
     return ("redirect", url, 302)
 
+def _emby_stream_reply(item_id: str, base: str) -> Tuple[str, Any, int]:
+    """Emby stream 统一入口：基础库（webdav）上游死时直接 502 说明，别 302 到死链让客户端干等。"""
+    url = _emby_stream_url(item_id, base)
+    if url and _dav_upstream_dead() and ("webdav.fucku.top" in url or url.startswith("/play")):
+        return ("json", {"error": _DAV_ERR_MSG}, 502)
+    return _stream_reply(url, base)
+
 def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes, base: str) -> Tuple[str, Any, int]:
     """返回 (kind, payload, status)：kind = json / redirect / status"""
     method = (method or "GET").upper()
@@ -2399,7 +2510,7 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
         if rest.startswith("Images/"):
             return _emby_image(iid, qs, base)
         if rest == "stream" or rest.startswith("stream"):
-            return _stream_reply(_emby_stream_url(iid, base), base)
+            return _emby_stream_reply(iid, base)
         if rest == "":
             d = _emby_item_detail(iid, base)
             if d is None:
@@ -2411,12 +2522,12 @@ def emby_dispatch(method: str, path: str, qs: Dict[str, List[str]], body: bytes,
     if parts and parts[0] == "Videos":
         iid = parts[1] if len(parts) > 1 else ""
         if "stream" in "/".join(parts[2:]) or (len(parts) >= 3 and "stream" in parts[2]):
-            return _stream_reply(_emby_stream_url(iid, base), base)
+            return _emby_stream_reply(iid, base)
         return ("json", {}, 200)
 
     # ---- 剧集 ----
     if parts and parts[0] == "Shows":
-        sid = parts[1] if len(parts) > 1 else ""
+        sid = _emby_canon_item_id(parts[1] if len(parts) > 1 else "")
         rest = "/".join(parts[2:])
         if sid.startswith("pyi:"):
             # py 源剧集：/Shows/{pyi}/Seasons、/Shows/{pyi}/Episodes、/Shows/{pyi}
@@ -2575,6 +2686,7 @@ def _embyimg_fetch(item_id: str, width: str = "300") -> Tuple[bytes, str]:
 
 def _emby_image(item_id: str, qs: Dict[str, List[str]], base: str) -> Tuple[str, Any, int]:
     """图片：优先用列表时记下的封面（0 缓存查表），没有再去取详情。"""
+    item_id = _emby_canon_item_id(item_id)
     if item_id.startswith(("pyi:", "pye:")):
         return _py_image(item_id, base, qs)
     kind, vid, num = _emby_item_id_parts(item_id)
@@ -2619,6 +2731,7 @@ def _emby_image_from_pic(pic: str, item_id: str, base: str,
 
 
 def _emby_stream_url(item_id: str, base: str) -> str:
+    item_id = _emby_canon_item_id(item_id)
     if item_id.startswith(("pyi:", "pye:")):
         return _py_stream_url(item_id, base)
     kind, vid, num = _emby_item_id_parts(item_id)
@@ -4040,6 +4153,8 @@ class Handler(BaseHTTPRequestHandler):
                     "img_cache": _img_n,
                     "vod_cache": len(_VOD_CACHE),
                     "keepwarm": int(_KEEPWARM_LAST),
+                    "dav_probe": {"alive": _DAV_PROBE["alive"], "ts": _DAV_PROBE["ts"],
+                                  "detail": _DAV_PROBE["detail"]},
                     "emby_recent": list(_EMBY_TRACE[-20:]),
                 })
                 try:
@@ -4053,7 +4168,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/":
                 host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
-                self._send_html(INDEX_HTML.replace("__BASE__", "http://" + host))
+                page = INDEX_HTML.replace("__BASE__", "http://" + host)
+                if _dav_upstream_dead():
+                    page = page.replace(
+                        "<body>",
+                        '<body><div style="background:#fff3f0;border:1px solid #efb39e;color:#8a2b10;'
+                        'padding:10px 14px;border-radius:8px;margin:12px 0">⚠️ MediaHub 基础库上游'
+                        '（webdav.fucku.top → 123pan CDN）暂无下载权限（403 50002），基础库暂时不可播；'
+                        '免扫4K / 椰子4K 库不受影响。自动探测中，恢复后自动解除。</div>', 1)
+                self._send_html(page)
                 return
             self._send_json({"code": 0, "msg": "not found: %s" % path}, 404)
         except BrokenPipeError:
@@ -4243,7 +4366,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             _warm_details()
         except Exception:
             pass
+        # 上游字节流探活（webdav → 123pan CDN），死时基础库快速失败
+        try:
+            _dav_probe_kick()
+        except Exception:
+            pass
     threading.Thread(target=_py_boot_warm, daemon=True).start()
+    threading.Thread(target=_dav_probe_loop, daemon=True).start()
 
     print("=" * 62)
     print("MediaHub 资源库 · 本地宿主已启动（爬虫: %s）" % type(SPIDER).__name__)
