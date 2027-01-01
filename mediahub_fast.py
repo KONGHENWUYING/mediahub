@@ -927,6 +927,33 @@ def _src_rank(iid):
     return 3
 
 
+def _search_annotate(items, base, budget=10.0):
+    """搜索：并发预检（最多等 budget 秒），**不删任何结果**——全部保留，
+    能播的 Playable=True（排前），其余标记为 False/未知（前端灰显）。"""
+    if not isinstance(items, list) or not items:
+        return items
+    pend = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if it.get('IsFolder') or str(it.get('Type') or '') == 'Series':
+            continue
+        iid = str(it.get('Id') or '')
+        if not iid or iid in pend:
+            continue
+        if _play_get(iid) is None:
+            try:
+                pend[iid] = _SEARCH_POOL.submit(_probe_one, iid, base)
+            except Exception:
+                pass
+    if pend:
+        try:
+            cf.wait(list(pend.values()), timeout=budget)
+        except Exception:
+            pass
+    return items
+
+
 def _search_playable_only(items, base, wd='', budget=22.0, cap=60):
     """搜索专用：按「来源可靠度 + 名字相关度」挑前 cap 个候选 → 并发预检 → **只返回能播的（206+ftyp）**。
     超时/不能播的一律不返回。"""
@@ -1025,8 +1052,8 @@ def list_items_playable(parent_id, start, limit, wd, base, extra=None):
         except Exception:
             pass
         try:
-            items = _search_playable_only(items, base, wd)
-            total = len(items)
+            items = _search_annotate(items, base)   # 只打标记、不删：搜索恢复正常数量，可播的排前
+            total = max(int(total or 0), len(items))
         except Exception:
             pass
     else:
