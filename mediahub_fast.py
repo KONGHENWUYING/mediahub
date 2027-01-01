@@ -978,6 +978,33 @@ def _search_playable_only(items, base, wd='', budget=22.0, cap=60):
     return out
 
 
+def _wait_playable(items, base, budget=10.0):
+    """列表（非搜索）：给还没有预检结果的 Movie/Episode 并发探一遍，最多等 budget 秒。
+    这样本次响应里就会带上确定的 Playable 状态（前端只显示 Playable=true 的）。"""
+    if not isinstance(items, list) or not items:
+        return items
+    pend = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if it.get('IsFolder') or str(it.get('Type') or '') == 'Series':
+            continue
+        iid = str(it.get('Id') or '')
+        if not iid or iid in pend:
+            continue
+        if _play_get(iid) is None:
+            try:
+                pend[iid] = _SEARCH_POOL.submit(_probe_one, iid, base)
+            except Exception:
+                pass
+    if pend:
+        try:
+            cf.wait(list(pend.values()), timeout=budget)
+        except Exception:
+            pass
+    return items
+
+
 def list_items_playable(parent_id, start, limit, wd, base, extra=None):
     """包一层 _emby_list_items：
     - 全局搜索：并上 py 源结果 → 并发现场预检 → **只留可播的**（播不了的直接不返回）
@@ -1000,6 +1027,11 @@ def list_items_playable(parent_id, start, limit, wd, base, extra=None):
         try:
             items = _search_playable_only(items, base, wd)
             total = len(items)
+        except Exception:
+            pass
+    else:
+        try:
+            items = _wait_playable(items, base)
         except Exception:
             pass
     try:
