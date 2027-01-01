@@ -900,14 +900,72 @@ def _merge_py_search(items, total, wd, limit):
     return out, total
 
 
+_SEARCH_POOL = cf.ThreadPoolExecutor(8, thread_name_prefix='searchchk')
+
+
+def _probe_one(vid, base):
+    """探一个 vid 的可播性并写进 _PLAY 缓存（已有缓存则直接返回）。"""
+    st = _play_get(vid)
+    if st is not None:
+        return st
+    st = _play_probe(vid, base)
+    with _PLAY_LOCK:
+        _PLAY[vid] = (time.time(), st)
+        if len(_PLAY) > 20000:
+            for old in list(_PLAY)[:2000]:
+                _PLAY.pop(old, None)
+    return st
+
+
+def _search_playable_only(items, base, budget=18.0):
+    """搜索专用：并发预检候选，**只保留确实能播（206 + ftyp）的**。
+    未测出结果的（超时/异常）一律不返回 → 搜索结果里不会再有播不了的条目。"""
+    if not isinstance(items, list) or not items:
+        return items
+    pend = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get('Id') or '')
+        if not iid or iid in pend:
+            continue
+        if _play_get(iid) is None:
+            try:
+                pend[iid] = _SEARCH_POOL.submit(_probe_one, iid, base)
+            except Exception:
+                pass
+    if pend:
+        try:
+            cf.wait(list(pend.values()), timeout=budget)
+        except Exception:
+            pass
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get('Id') or '')
+        if _play_get(iid) == 'ok':
+            it['Playable'] = True
+            it['PlayableState'] = 'ok'
+            out.append(it)
+    return out
+
+
 def list_items_playable(parent_id, start, limit, wd, base, extra=None):
-    """包一层 _emby_list_items：给列表条目打 Playable 标记并按可播性排序；全局搜索并上 py 源结果。"""
+    """包一层 _emby_list_items：
+    - 全局搜索：并上 py 源结果 → 并发现场预检 → **只留可播的**（播不了的直接不返回）
+    - 列表：给条目打 Playable 标记并按可播性排序"""
     items, total = _ORIG_EMBY_LIST(parent_id, start, limit, wd, base, extra)
-    try:
-        if wd and not parent_id and int(start or 0) == 0:
+    if wd and not parent_id and int(start or 0) == 0:
+        try:
             items, total = _merge_py_search(items, total, wd, limit)
-    except Exception:
-        pass
+        except Exception:
+            pass
+        try:
+            items = _search_playable_only(items, base)
+            total = len(items)
+        except Exception:
+            pass
     try:
         items = _annotate_playable(items, base)
     except Exception:
