@@ -900,7 +900,7 @@ def _merge_py_search(items, total, wd, limit):
     return out, total
 
 
-_SEARCH_POOL = cf.ThreadPoolExecutor(8, thread_name_prefix='searchchk')
+_SEARCH_POOL = cf.ThreadPoolExecutor(10, thread_name_prefix='searchchk')
 
 
 def _probe_one(vid, base):
@@ -917,15 +917,29 @@ def _probe_one(vid, base):
     return st
 
 
-def _search_playable_only(items, base, budget=18.0):
-    """搜索专用：并发预检候选，**只保留确实能播（206 + ftyp）的**。
-    未测出结果的（超时/异常）一律不返回 → 搜索结果里不会再有播不了的条目。"""
+def _search_playable_only(items, base, wd='', budget=20.0, cap=36):
+    """搜索专用：挑最相关的 cap 个候选 → 并发预检 → **只返回能播的（206+ftyp）**。
+    相关度：名字==关键词 > 名字含关键词 > 其它；超时/不能播的一律不返回。"""
     if not isinstance(items, list) or not items:
         return items
+    q = str(wd or '').strip().lower()
+
+    def rel(it):
+        nm = str(it.get('Name') or '').lower()
+        if not q:
+            return 1
+        if nm == q:
+            return 0
+        if q in nm:
+            return 1
+        return 2
+
+    cands = [it for it in items if isinstance(it, dict) and it.get('Id')]
+    cands.sort(key=rel)
+    cands = cands[:cap]
+
     pend = {}
-    for it in items:
-        if not isinstance(it, dict):
-            continue
+    for it in cands:
         iid = str(it.get('Id') or '')
         if not iid or iid in pend:
             continue
@@ -939,12 +953,15 @@ def _search_playable_only(items, base, budget=18.0):
             cf.wait(list(pend.values()), timeout=budget)
         except Exception:
             pass
+
     out = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
+    seen = set()
+    for it in cands:
         iid = str(it.get('Id') or '')
+        if iid in seen:
+            continue
         if _play_get(iid) == 'ok':
+            seen.add(iid)
             it['Playable'] = True
             it['PlayableState'] = 'ok'
             out.append(it)
@@ -962,7 +979,7 @@ def list_items_playable(parent_id, start, limit, wd, base, extra=None):
         except Exception:
             pass
         try:
-            items = _search_playable_only(items, base)
+            items = _search_playable_only(items, base, wd)
             total = len(items)
         except Exception:
             pass
