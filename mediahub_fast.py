@@ -776,7 +776,7 @@ _PLAY_POOL = cf.ThreadPoolExecutor(3, thread_name_prefix='playchk')
 _PLAY_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
             'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
 _PLAY_TTL = {'ok': 6 * 3600, 'mkv': 6 * 3600, 'dead': 900, 'none': 900, 'err': 300, 'other': 1800}
-_PLAY_RANK = {'ok': 0, 'other': 1, 'err': 2, 'none': 3, 'dead': 4, 'mkv': 5}
+_PLAY_RANK = {'ok': 0, 'other': 1, 'err': 2, 'none': 3, 'dead': 4, 'mkv': 5, 'series': 6}
 
 
 def _series_ep_probe_id(vid):
@@ -802,15 +802,6 @@ def _play_probe(vid, base):
         ms = (d or {}).get('MediaSources') or []
     except Exception:
         return 'err'
-    if not ms:
-        # 剧集（Series）：PlaybackInfo 对多集剧集故意回 NoMediaError → 拿第一集来探
-        ep = _series_ep_probe_id(vid)
-        if ep:
-            try:
-                d2 = H._emby_playback_info(ep, base)
-                ms = (d2 or {}).get('MediaSources') or []
-            except Exception:
-                ms = []
     if not ms:
         return 'none'
     url = str(ms[0].get('DirectStreamUrl') or '')
@@ -925,7 +916,7 @@ def _merge_py_search(items, total, wd, limit):
     return out, total
 
 
-_SEARCH_POOL = cf.ThreadPoolExecutor(32, thread_name_prefix='searchchk')
+_SEARCH_POOL = cf.ThreadPoolExecutor(16, thread_name_prefix='searchchk')
 
 
 def _probe_one(vid, base):
@@ -961,6 +952,8 @@ def _search_annotate(items, base, budget=10.0):
     for it in items:
         if not isinstance(it, dict):
             continue
+        if str(it.get('Type') or '') == 'Series' or it.get('IsFolder'):
+            continue                      # 剧集不做探活（太慢），直接由 _annotate_playable 标成播不了
         iid = str(it.get('Id') or '')
         if not iid or iid in pend:
             continue
@@ -1028,7 +1021,7 @@ def _search_playable_only(items, base, wd='', budget=22.0, cap=60):
     return out
 
 
-def _wait_playable(items, base, budget=6.0):
+def _wait_playable(items, base, budget=8.0):
     """列表（非搜索）：给还没有预检结果的 Movie/Episode 并发探一遍，最多等 budget 秒。
     这样本次响应里就会带上确定的 Playable 状态（前端只显示 Playable=true 的）。"""
     if not isinstance(items, list) or not items:
@@ -1101,6 +1094,11 @@ def _annotate_playable(items, base):
             continue
         iid = str(it.get('Id') or '')
         if not iid:
+            out.append(it)
+            continue
+        if it.get('IsFolder') or str(it.get('Type') or '') == 'Series':
+            it['Playable'] = False
+            it['PlayableState'] = 'series'
             out.append(it)
             continue
         st = _play_get(iid)
