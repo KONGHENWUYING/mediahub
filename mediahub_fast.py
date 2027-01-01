@@ -900,7 +900,7 @@ def _merge_py_search(items, total, wd, limit):
     return out, total
 
 
-_SEARCH_POOL = cf.ThreadPoolExecutor(10, thread_name_prefix='searchchk')
+_SEARCH_POOL = cf.ThreadPoolExecutor(16, thread_name_prefix='searchchk')
 
 
 def _probe_one(vid, base):
@@ -917,9 +917,19 @@ def _probe_one(vid, base):
     return st
 
 
-def _search_playable_only(items, base, wd='', budget=20.0, cap=36):
-    """搜索专用：挑最相关的 cap 个候选 → 并发预检 → **只返回能播的（206+ftyp）**。
-    相关度：名字==关键词 > 名字含关键词 > 其它；超时/不能播的一律不返回。"""
+def _src_rank(iid):
+    """候选来源优先级：免扫4K(数字id) > 4K专区 > 其它 py 源 > 基础库(snapshot)"""
+    if iid.startswith('pyi:'):
+        nm = iid.split(':')[1] if iid.count(':') >= 2 else ''
+        return 1 if nm == 'k4zone' else 2
+    if iid.isdigit():
+        return 0
+    return 3
+
+
+def _search_playable_only(items, base, wd='', budget=22.0, cap=60):
+    """搜索专用：按「来源可靠度 + 名字相关度」挑前 cap 个候选 → 并发预检 → **只返回能播的（206+ftyp）**。
+    超时/不能播的一律不返回。"""
     if not isinstance(items, list) or not items:
         return items
     q = str(wd or '').strip().lower()
@@ -935,7 +945,7 @@ def _search_playable_only(items, base, wd='', budget=20.0, cap=36):
         return 2
 
     cands = [it for it in items if isinstance(it, dict) and it.get('Id')]
-    cands.sort(key=rel)
+    cands.sort(key=lambda it: (_src_rank(str(it.get('Id') or '')), rel(it)))
     cands = cands[:cap]
 
     pend = {}
@@ -976,6 +986,15 @@ def list_items_playable(parent_id, start, limit, wd, base, extra=None):
     if wd and not parent_id and int(start or 0) == 0:
         try:
             items, total = _merge_py_search(items, total, wd, limit)
+        except Exception:
+            pass
+        try:
+            # 上游活时原逻辑不搜免扫4K（只有 <8 条才搜）；这里无论死活都补上，免扫4K 是主要可播来源
+            if not H._dav_upstream_dead():
+                oi, ot = H._okemby_list("", 0, max(10, min(int(limit or 30), 30)), wd)
+                if oi:
+                    items = list(oi) + list(items)
+                    total = int(total or 0) + int(ot or 0)
         except Exception:
             pass
         try:
