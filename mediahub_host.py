@@ -2100,6 +2100,7 @@ def _dav_probe_once() -> bool:
     if not urls:
         _DAV_PROBE.update(ts=time.time(), detail="probe: no webdav candidate")
         return _DAV_PROBE["alive"] is True     # 取不到基础库候选 → 不改状态
+    last = ""
     for vid, u in urls[:3]:
         req = urllib.request.Request(u, headers={"Range": "bytes=0-0", "User-Agent": "MediaHubProbe/1.0"})
         try:
@@ -2113,13 +2114,18 @@ def _dav_probe_once() -> bool:
                 body = ex.read(120).decode("utf-8", "replace")
             except Exception:
                 pass
-            ok = ex.code in (200, 206)
-            _DAV_PROBE.update(alive=ok, ts=time.time(),
-                              detail="probe %s -> HTTP %s %s" % (vid, ex.code, body[:80].replace("\n", " ")))
-            return ok
+            if ex.code in (401, 403, 410):
+                # 明确的「无权限/已失效」才算死（123pan CDN 50002 → 403）
+                _DAV_PROBE.update(alive=False, ts=time.time(),
+                                  detail="probe %s -> HTTP %s %s" % (vid, ex.code, body[:80].replace("\n", " ")))
+                return False
+            last = "HTTP %s %s" % (ex.code, body[:60].replace("\n", " "))
+            continue                 # 其它错误码 → 换下一个候选
         except Exception as exc:
-            _DAV_PROBE.update(alive=False, ts=time.time(), detail="probe %s -> %s" % (vid, str(exc)[:60]))
-            return False
+            last = str(exc)[:60]
+            continue                 # 超时/网络错 ≠ 上游死：换下一个候选，别把基础库误隐藏
+    # 没有明确结论（全超时/网络错）→ 维持上次状态，不改 alive
+    _DAV_PROBE.update(ts=time.time(), detail="probe inconclusive: %s" % last)
     return _DAV_PROBE["alive"] is True
 
 _DAV_PROBE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dav_probe.json")
