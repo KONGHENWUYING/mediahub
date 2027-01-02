@@ -888,7 +888,7 @@ def _merge_py_search(items, total, wd, limit):
     ex = cf.ThreadPoolExecutor(len(names), thread_name_prefix='pysearch')
     try:
         futs = [ex.submit(one, n) for n in names]
-        cf.wait(futs, timeout=9)
+        cf.wait(futs, timeout=5)
         for f in futs:
             if not f.done():
                 continue
@@ -943,7 +943,7 @@ def _src_rank(iid):
     return 3
 
 
-def _search_annotate(items, base, budget=10.0):
+def _search_annotate(items, base, budget=6.0):
     """搜索：并发预检（最多等 budget 秒），**不删任何结果**——全部保留，
     能播的 Playable=True（排前），其余标记为 False/未知（前端灰显）。"""
     if not isinstance(items, list) or not items:
